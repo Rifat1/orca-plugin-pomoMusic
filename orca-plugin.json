@@ -18,5 +18,5 @@
     "commands": [{ "id": "openPanel", "title": "Open Pomo Music", "when": "global" }],
     "statusBarItems": [{ "id": "countdown", "text": "", "icon": "play", "tooltip": "Pomo Music", "command": "openPanel" }]
   },
-  "capabilities": [{ "kind": "storage:own" }, { "kind": "notifications:show" }]
+  "capabilities": [{ "kind": "storage:own" }, { "kind": "notifications:show" }, { "kind": "workspace:write" }]
 }

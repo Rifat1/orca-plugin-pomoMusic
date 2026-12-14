@@ -52,9 +52,10 @@ export class WorkerCore {
   constructor(private deps: CoreDeps) {
     // A player-ended event from an adapter may carry an error; either way it
     // means the current track is over and advancement handles it the same.
-    this.deps.player.onEnded(() => {
-      void this.handleEnded()
-    })
+    // Return the advancement promise (adapters ignore it) so main.ts can
+    // route this callback through its serialization chain and await the
+    // full advancement instead of racing a concurrent handler.
+    this.deps.player.onEnded(() => this.handleEnded())
   }
 
   async init(): Promise<StateSnapshot> {

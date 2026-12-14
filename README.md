@@ -4,4 +4,4 @@ Pomo Music is an Orca plugin that combines a Pomodoro-style focus timer with pla
 
 Status: in development.
 
-While a focus session is active, the status-bar item shows the remaining time. Orca has no host API for a worker command to open its own panel, so pressing the item is display-first: it only toggles the right sidebar when the plugin is granted the `workspace:write` capability (not requested in v1). Open the panel from the right sidebar instead.
+While a focus session is active, the status-bar item shows the remaining time. Orca has no host API for a worker command to open its own panel directly, so pressing the item toggles the right sidebar (via the plugin's `workspace:write` capability) — open the Pomo Music panel from the sidebar itself.

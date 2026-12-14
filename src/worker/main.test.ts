@@ -4,6 +4,15 @@ import { dirname, join } from 'node:path'
 import { env, platform } from 'node:process'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as worker from './main.ts'
+import { WorkerCore } from './core.ts'
+import type { PlayerAdapter } from './player.ts'
+import type { TrackMeta } from '../protocol.ts'
+
+// The serialization seam main.ts wires around the player (see the
+// ended-advancement tests below). mountWorker cannot inject a fake player
+// into activate(), so those tests drive the same proxy + chain + WorkerCore
+// composition directly with a fake adapter.
+const { createSerialChain, EndedSerializingPlayer } = worker
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'pomo-main-'))
@@ -40,6 +49,100 @@ async function writeWav(root: string, rel: string, seconds = 2): Promise<void> {
   const full = join(root, rel)
   await mkdir(dirname(full), { recursive: true })
   await writeFile(full, wavBytes(seconds))
+}
+
+class GatedFakePlayer implements PlayerAdapter {
+  readonly kind = 'fake'
+  readonly id = 'fake-player'
+  playCalls: string[] = []
+  stopCalls = 0
+  disposeCalls = 0
+  emitEndedOnStop = false
+  private activePlays = 0
+  maxActivePlays = 0
+  private gateArmed = false
+  private releaseGate: (() => void) | null = null
+  private endedCb: ((err?: Error) => void) | null = null
+
+  unplayableExtensions(): string[] {
+    return []
+  }
+  canPlay(): boolean {
+    return true
+  }
+  armGate(): void {
+    this.gateArmed = true
+  }
+  release(): void {
+    this.releaseGate?.()
+  }
+  async play(path: string): Promise<void> {
+    this.playCalls.push(path)
+    this.activePlays += 1
+    if (this.activePlays > this.maxActivePlays) this.maxActivePlays = this.activePlays
+    if (this.gateArmed) {
+      this.gateArmed = false
+      await new Promise<void>((resolve) => {
+        this.releaseGate = resolve
+      })
+    }
+    this.activePlays -= 1
+  }
+  async pause(): Promise<void> {}
+  async resume(): Promise<void> {}
+  async stop(): Promise<void> {
+    this.stopCalls += 1
+    if (this.emitEndedOnStop) this.emitEnded()
+  }
+  positionSec(): number {
+    return 0
+  }
+  onEnded(cb: (err?: Error) => void): void {
+    this.endedCb = cb
+  }
+  emitEnded(): void {
+    this.endedCb?.()
+  }
+  dispose(): void {
+    this.disposeCalls += 1
+  }
+}
+
+function fakeTrack(id: string): TrackMeta {
+  return { id, title: id, artist: 'artist', durationSec: 240, colorSeed: 1 }
+}
+
+function flush(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+// Mirrors main.ts composition: EndedSerializingPlayer around the raw player,
+// core calls and ended advancements sharing one createSerialChain chain.
+function makeEndedHarness() {
+  const serial = createSerialChain()
+  const raw = new GatedFakePlayer()
+  let acceptingEnded = true
+  const player = new EndedSerializingPlayer(raw, serial.enqueue, () => acceptingEnded)
+  const core = new WorkerCore({
+    player,
+    now: () => 1_000_000,
+    loadSettings: async () => ({ folderPath: '/music', durationMin: 10, pauseMusicAtEnd: true }),
+    saveSettings: async () => {},
+    scan: async () => ({
+      tracks: [fakeTrack('a.mp3'), fakeTrack('b.mp3'), fakeTrack('c.mp3')],
+      skipped: 0,
+    }),
+    onState: () => {},
+    notify: () => {},
+  })
+  return {
+    serial,
+    raw,
+    core,
+    setAcceptingEnded: (value: boolean) => {
+      acceptingEnded = value
+    },
+  }
 }
 
 test('getState returns default idle snapshot with empty storage', async () => {
@@ -175,18 +278,90 @@ test('all panel handlers are registered and answer on an idle worker', async () 
   }
 })
 
-test('openPanel command toggles the right sidebar when permitted', async () => {
-  const host = mockHost({
-    capabilities: ['storage:own', 'notifications:show', 'workspace:write'],
-  })
-  const mounted = await mountWorker(worker, { host })
+test('openPanel command toggles the right sidebar with manifest capabilities', async () => {
+  // No mockHost capability override: mountWorker defaults to the manifest's
+  // declared capabilities, which include workspace:write for commands.run.
+  const mounted = await mountWorker(worker)
   try {
     await mounted.command('openPanel')
-    const calls = host.callsOf('commands.run') as Array<{ action: string }>
+    const calls = mounted.host.callsOf('commands.run') as Array<{ action: string }>
     assert.equal(calls.length, 1)
     assert.equal(calls[0].action, 'sidebar.right.toggle')
     assert.deepEqual(mounted.refusals, [])
   } finally {
     await mounted.deactivate()
   }
+})
+
+test('openPanel without workspace:write makes no commands.run call', async () => {
+  const host = mockHost({ capabilities: ['storage:own', 'notifications:show'] })
+  const mounted = await mountWorker(worker, { host })
+  try {
+    const result = await mounted.command('openPanel')
+    assert.equal(typeof result, 'string')
+    assert.deepEqual(host.callsOf('commands.run'), [])
+    assert.deepEqual(mounted.refusals, [])
+  } finally {
+    await mounted.deactivate()
+  }
+})
+
+test('ended event during a next handler awaiting play does not double-advance', async () => {
+  const { serial, raw, core } = makeEndedHarness()
+  await serial.enqueue(() => core.init())
+  const started = await serial.enqueue(() => core.play())
+  const firstTrack = started.currentTrackId
+  assert.notEqual(firstTrack, null)
+  assert.equal(raw.playCalls.length, 1)
+
+  // Handler task: next() moves to the second track and awaits a gated play.
+  raw.armGate()
+  const nextPromise = serial.enqueue(() => core.next())
+  await flush()
+  assert.equal(raw.playCalls.length, 2)
+
+  // The previous track's ended event arrives while that play is pending. It
+  // must queue behind the handler on the chain, not advance concurrently.
+  raw.emitEnded()
+  await flush()
+  assert.equal(raw.playCalls.length, 2)
+  assert.equal(raw.maxActivePlays, 1)
+
+  raw.release()
+  const afterNext = await nextPromise
+  assert.notEqual(afterNext.currentTrackId, firstTrack)
+
+  // Now the queued advancement runs exactly one more step: three sequential
+  // plays, never two in flight, three distinct tracks.
+  await serial.settle()
+  const finished = core.getState()
+  assert.equal(finished.status, 'playing')
+  assert.equal(raw.playCalls.length, 3)
+  assert.equal(raw.maxActivePlays, 1)
+  assert.notEqual(finished.currentTrackId, firstTrack)
+  assert.notEqual(finished.currentTrackId, afterNext.currentTrackId)
+})
+
+test('ended event during deactivate does not advance after stop', async () => {
+  const { serial, raw, core, setAcceptingEnded } = makeEndedHarness()
+  await serial.enqueue(() => core.init())
+  const started = await serial.enqueue(() => core.play())
+  const firstTrack = started.currentTrackId
+  assert.equal(raw.playCalls.length, 1)
+
+  raw.emitEndedOnStop = true
+  // main.ts deactivate() sequence: stop accepting ended events, settle the
+  // chain, stop the player, dispose. The stop-triggered ended event must be
+  // dropped, not resurrect playback.
+  setAcceptingEnded(false)
+  await serial.settle()
+  await raw.stop()
+  raw.dispose()
+  await flush()
+  await serial.settle()
+
+  assert.equal(raw.stopCalls, 1)
+  assert.equal(raw.disposeCalls, 1)
+  assert.equal(raw.playCalls.length, 1)
+  assert.equal(core.getState().currentTrackId, firstTrack)
 })

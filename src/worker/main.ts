@@ -125,6 +125,106 @@ function formatCountdown(totalSec: number): string {
   return `${mm}:${ss}`
 }
 
+export interface SerialChain {
+  enqueue: <T>(task: () => Promise<T> | T) => Promise<T>
+  settle: () => Promise<void>
+}
+
+/**
+ * The single serialization chain every WorkerCore call runs on (binding
+ * ruling B): panel handlers, the 1s tick, init, and player-ended
+ * advancements. Tasks run one at a time in enqueue order; the tail never
+ * rejects, so one failed task cannot stall the chain.
+ */
+export function createSerialChain(): SerialChain {
+  let chain: Promise<void> = Promise.resolve()
+  return {
+    enqueue: <T>(task: () => Promise<T> | T): Promise<T> => {
+      const run = chain.then(task)
+      chain = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    },
+    settle: () => chain,
+  }
+}
+
+/**
+ * Player proxy that routes ended events through the serial chain. The core
+ * registers its advancement callback on the wrapped player; the callback
+ * returns the advancement promise, so enqueueing it makes the chain await
+ * the whole advancement — an ended event arriving while a handler awaits
+ * `play()` queues behind that handler instead of advancing concurrently.
+ * Once `acceptsEnded` goes false (deactivate), ended events are dropped, so
+ * a stop-triggered ended event cannot resurrect playback during shutdown.
+ */
+export class EndedSerializingPlayer implements PlayerAdapter {
+  private readonly innerPlayer: PlayerAdapter
+  private readonly enqueueEnded: SerialChain['enqueue']
+  private readonly acceptsEnded: () => boolean
+
+  constructor(
+    innerPlayer: PlayerAdapter,
+    enqueueEnded: SerialChain['enqueue'],
+    acceptsEnded: () => boolean = () => true,
+  ) {
+    this.innerPlayer = innerPlayer
+    this.enqueueEnded = enqueueEnded
+    this.acceptsEnded = acceptsEnded
+  }
+
+  get kind(): string {
+    return this.innerPlayer.kind
+  }
+
+  get id(): string {
+    return this.innerPlayer.id
+  }
+
+  unplayableExtensions(): string[] {
+    return this.innerPlayer.unplayableExtensions()
+  }
+
+  canPlay(path: string): boolean {
+    return this.innerPlayer.canPlay(path)
+  }
+
+  play(path: string): Promise<void> {
+    return this.innerPlayer.play(path)
+  }
+
+  pause(): Promise<void> {
+    return this.innerPlayer.pause()
+  }
+
+  resume(): Promise<void> {
+    return this.innerPlayer.resume()
+  }
+
+  stop(): Promise<void> {
+    return this.innerPlayer.stop()
+  }
+
+  positionSec(): number {
+    return this.innerPlayer.positionSec()
+  }
+
+  onEnded(cb: (err?: Error) => void): void {
+    this.innerPlayer.onEnded((err?: Error) => {
+      if (!this.acceptsEnded()) return
+      void this.enqueueEnded(async () => {
+        await cb(err)
+      })
+    })
+  }
+
+  dispose(): void {
+    this.innerPlayer.dispose()
+  }
+}
+
 function plainError(err: unknown): Error {
   const message = err instanceof Error ? err.message : String(err)
   return new Error(message || 'Action failed')
@@ -134,26 +234,27 @@ interface ActiveWorker {
   player: PlayerAdapter
   clearTimers: () => void
   settleChain: () => Promise<void>
+  beginShutdown: () => void
 }
 
 let activeWorker: ActiveWorker | null = null
 
 export default function activate(orca: OrcaWorkerApi): Promise<void> {
-  const player: PlayerAdapter = detectPlayer(pathProbe, platform) ?? new NoPlayerAdapter()
-
   // --- serialization chain (binding ruling B) ------------------------------
-  // Every WorkerCore call (panel handlers, the 1s tick, init) runs through
-  // this single promise chain so panel requests cannot interleave core
-  // awaits with each other or with the ticker.
-  let chain: Promise<void> = Promise.resolve()
-  function enqueue<T>(task: () => Promise<T> | T): Promise<T> {
-    const run = chain.then(task)
-    chain = run.then(
-      () => undefined,
-      () => undefined,
-    )
-    return run
-  }
+  // Every WorkerCore call (panel handlers, the 1s tick, init, and
+  // player-ended advancements via EndedSerializingPlayer) runs through this
+  // single promise chain so core awaits cannot interleave.
+  const serial = createSerialChain()
+  const enqueue = serial.enqueue
+
+  let acceptingEnded = true
+  const detectedPlayer: PlayerAdapter =
+    detectPlayer(pathProbe, platform) ?? new NoPlayerAdapter()
+  const player: PlayerAdapter = new EndedSerializingPlayer(
+    detectedPlayer,
+    enqueue,
+    () => acceptingEnded,
+  )
   function serialized<T>(task: () => Promise<T> | T): Promise<T> {
     return enqueue(task).catch((err: unknown) => {
       throw plainError(err)
@@ -323,10 +424,10 @@ export default function activate(orca: OrcaWorkerApi): Promise<void> {
   // hello-orca and the authoring/host-api docs: `orca.plugin.open` is a CLI
   // dev tool only, and `commands.run` offers built-in actions, never a
   // plugin panel). Per the brief fallback, `openPanel` toggles the right
-  // sidebar via `commands.run` when permitted — that needs the
-  // `workspace:write` capability, which the manifest deliberately does not
-  // request, so the item is display-first until consent grants it. No host
-  // method is invented.
+  // sidebar via `commands.run`, which needs the `workspace:write`
+  // capability the manifest requests for exactly this; the check below only
+  // guards the (defensive) case where consent somehow did not grant it. No
+  // host method is invented, and no refused call is made in that case.
   orca.commands.register('openPanel', async () => {
     if (!orca.grantedCapabilities.includes('workspace:write')) {
       orca.log(
@@ -363,7 +464,10 @@ export default function activate(orca: OrcaWorkerApi): Promise<void> {
   activeWorker = {
     player,
     clearTimers,
-    settleChain: () => chain,
+    settleChain: () => serial.settle(),
+    beginShutdown: () => {
+      acceptingEnded = false
+    },
   }
 
   // Init (load settings + scan persisted folder) is the first task on the
@@ -382,6 +486,11 @@ export async function deactivate(): Promise<void> {
   const current = activeWorker
   activeWorker = null
   if (current === null) return
+  // First, synchronously: drop any ended event from here on. An advancement
+  // already queued is still awaited via settleChain below, but the ended
+  // event that player.stop() itself triggers can no longer enqueue one, so
+  // dispose cannot race a resurrecting advancement.
+  current.beginShutdown()
   current.clearTimers()
   try {
     await current.settleChain()

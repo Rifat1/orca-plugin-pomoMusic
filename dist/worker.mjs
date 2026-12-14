@@ -10344,9 +10344,7 @@ var DEFAULT_SETTINGS = {
 var WorkerCore = class {
   constructor(deps) {
     this.deps = deps;
-    this.deps.player.onEnded(() => {
-      void this.handleEnded();
-    });
+    this.deps.player.onEnded(() => this.handleEnded());
   }
   settings = { ...DEFAULT_SETTINGS };
   activeFolderPath = "";
@@ -16360,22 +16358,83 @@ function formatCountdown(totalSec) {
   const ss = String(sec % 60).padStart(2, "0");
   return `${mm}:${ss}`;
 }
+function createSerialChain() {
+  let chain = Promise.resolve();
+  return {
+    enqueue: (task) => {
+      const run = chain.then(task);
+      chain = run.then(
+        () => void 0,
+        () => void 0
+      );
+      return run;
+    },
+    settle: () => chain
+  };
+}
+var EndedSerializingPlayer = class {
+  innerPlayer;
+  enqueueEnded;
+  acceptsEnded;
+  constructor(innerPlayer, enqueueEnded, acceptsEnded = () => true) {
+    this.innerPlayer = innerPlayer;
+    this.enqueueEnded = enqueueEnded;
+    this.acceptsEnded = acceptsEnded;
+  }
+  get kind() {
+    return this.innerPlayer.kind;
+  }
+  get id() {
+    return this.innerPlayer.id;
+  }
+  unplayableExtensions() {
+    return this.innerPlayer.unplayableExtensions();
+  }
+  canPlay(path) {
+    return this.innerPlayer.canPlay(path);
+  }
+  play(path) {
+    return this.innerPlayer.play(path);
+  }
+  pause() {
+    return this.innerPlayer.pause();
+  }
+  resume() {
+    return this.innerPlayer.resume();
+  }
+  stop() {
+    return this.innerPlayer.stop();
+  }
+  positionSec() {
+    return this.innerPlayer.positionSec();
+  }
+  onEnded(cb) {
+    this.innerPlayer.onEnded((err) => {
+      if (!this.acceptsEnded()) return;
+      void this.enqueueEnded(async () => {
+        await cb(err);
+      });
+    });
+  }
+  dispose() {
+    this.innerPlayer.dispose();
+  }
+};
 function plainError(err) {
   const message = err instanceof Error ? err.message : String(err);
   return new Error(message || "Action failed");
 }
 var activeWorker = null;
 function activate(orca) {
-  const player = detectPlayer(pathProbe, platform) ?? new NoPlayerAdapter();
-  let chain = Promise.resolve();
-  function enqueue(task) {
-    const run = chain.then(task);
-    chain = run.then(
-      () => void 0,
-      () => void 0
-    );
-    return run;
-  }
+  const serial = createSerialChain();
+  const enqueue = serial.enqueue;
+  let acceptingEnded = true;
+  const detectedPlayer = detectPlayer(pathProbe, platform) ?? new NoPlayerAdapter();
+  const player = new EndedSerializingPlayer(
+    detectedPlayer,
+    enqueue,
+    () => acceptingEnded
+  );
   function serialized(task) {
     return enqueue(task).catch((err) => {
       throw plainError(err);
@@ -16544,7 +16603,10 @@ function activate(orca) {
   activeWorker = {
     player,
     clearTimers,
-    settleChain: () => chain
+    settleChain: () => serial.settle(),
+    beginShutdown: () => {
+      acceptingEnded = false;
+    }
   };
   const initDone = enqueue(() => core.init()).catch((err) => {
     try {
@@ -16558,6 +16620,7 @@ async function deactivate() {
   const current = activeWorker;
   activeWorker = null;
   if (current === null) return;
+  current.beginShutdown();
   current.clearTimers();
   try {
     await current.settleChain();
@@ -16573,6 +16636,8 @@ async function deactivate() {
   }
 }
 export {
+  EndedSerializingPlayer,
+  createSerialChain,
   deactivate,
   activate as default
 };

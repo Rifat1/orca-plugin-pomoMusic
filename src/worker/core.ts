@@ -19,12 +19,30 @@ const DEFAULT_SETTINGS: StoredSettings = {
   pauseMusicAtEnd: true,
 }
 
+/** An error-ended (or play-rejected) track that started within this window counts as an immediate failure. */
+export const IMMEDIATE_FAILURE_WINDOW_MS = 1000
+/** Consecutive immediate failures that trip the breaker: playback gives up to idle instead of respawning forever. */
+export const MAX_CONSECUTIVE_IMMEDIATE_FAILURES = 3
+
 /**
  * Session/timer state machine. Timer and music start and pause together;
  * expiry is driven by tick() (called by main's ~1s interval, or a fake clock
  * in tests). A live session captures its duration and folder at build time:
  * mid-session setFolder/setDurationMin only update stored settings and apply
  * at the next session build or on reset().
+ *
+ * Queue candidates are filtered by player.canPlay() whenever a queue is
+ * built/appended (the library snapshot stays the full scanned library), so
+ * known-unplayable formats are never spawned. The one exception is an
+ * explicitly selected start track: user intent keeps it first even when
+ * unplayable, and the immediate-failure breaker bounds any damage. The
+ * breaker counts consecutive immediate failures — a play() rejection, or an
+ * error-ended event within IMMEDIATE_FAILURE_WINDOW_MS of the track segment
+ * start — and gives up to idle at the threshold (no expiry, no notification,
+ * no further spawns). A natural end, a late error end, manual transport
+ * navigation, resume, or a fresh session resets the streak; a successful
+ * play() spawn alone does not, because some backends spawn fine and only
+ * fail when the format is decoded.
  */
 export class WorkerCore {
   private settings: StoredSettings = { ...DEFAULT_SETTINGS }
@@ -48,14 +66,20 @@ export class WorkerCore {
   // play() resolution cannot resurrect stale state.
   private playGeneration = 0
   private endedAdvanceInFlight = false
+  // Consecutive immediate failures (see class comment); reset on natural or
+  // late ends, manual navigation, resume, and fresh sessions.
+  private consecutiveImmediateFailures = 0
+  // Segment start of the current track: last successful play() or resume().
+  private currentTrackSegmentStartMs: number | null = null
 
   constructor(private deps: CoreDeps) {
-    // A player-ended event from an adapter may carry an error; either way it
-    // means the current track is over and advancement handles it the same.
-    // Return the advancement promise (adapters ignore it) so main.ts can
-    // route this callback through its serialization chain and await the
-    // full advancement instead of racing a concurrent handler.
-    this.deps.player.onEnded(() => this.handleEnded())
+    // The ended error argument distinguishes a natural track end (advance,
+    // reset the failure streak) from a fatal player error (counts toward
+    // the immediate-failure breaker). Return the advancement promise
+    // (adapters ignore it) so main.ts can route this callback through its
+    // serialization chain and await the full advancement instead of racing
+    // a concurrent handler.
+    this.deps.player.onEnded((err) => this.handleEnded(err))
   }
 
   async init(): Promise<StateSnapshot> {
@@ -174,6 +198,8 @@ export class WorkerCore {
 
   async next(): Promise<StateSnapshot> {
     if (this.currentIndex < 0 || this.queue.length === 0) return this.getState()
+    // Manual transport intervention breaks any auto-advancement failure streak.
+    this.consecutiveImmediateFailures = 0
     if (this.currentIndex < this.queue.length - 1) {
       this.currentIndex += 1
       if (this.status === 'playing' || this.musicPlaying) {
@@ -205,6 +231,7 @@ export class WorkerCore {
 
   async previous(): Promise<StateSnapshot> {
     if (this.currentIndex < 0 || this.queue.length === 0) return this.getState()
+    this.consecutiveImmediateFailures = 0
     if (this.currentIndex > 0) this.currentIndex -= 1
     // At the first track, previous restarts it.
     if (this.status === 'playing' || this.musicPlaying) {
@@ -236,6 +263,8 @@ export class WorkerCore {
     this.remainingMs = null
     this.musicPlaying = false
     this.trackStartedInPlayer = false
+    this.consecutiveImmediateFailures = 0
+    this.currentTrackSegmentStartMs = null
     this.sessionDurationMin = this.settings.durationMin
     if (hadSession) {
       try {
@@ -264,10 +293,17 @@ export class WorkerCore {
                 : 0,
             )
           : (this.remainingMs ?? 0) / 1000
-      // Throws 'unknown track' before any state changes if absent.
-      const queue = createQueue(this.library, { fillSec, startTrackId: trackId })
+      // Throws 'unknown track' before any state changes if absent. Fill
+      // comes from playable tracks only, but an explicitly selected track
+      // stays first even when the backend cannot play it (user intent;
+      // the breaker bounds a resulting immediate failure).
+      const queue = createQueue(this.queueSourceTracks(this.library, this.activeFolderPath, trackId), {
+        fillSec,
+        startTrackId: trackId,
+      })
       this.queue = queue
       this.currentIndex = 0
+      this.consecutiveImmediateFailures = 0
       if (this.status === 'playing') {
         await this.startTrackFrom(0)
       } else {
@@ -301,6 +337,39 @@ export class WorkerCore {
 
   private absPath(id: string): string {
     return join(this.activeFolderPath, ...id.split('/'))
+  }
+
+  private canPlayTrack(folder: string, track: TrackMeta): boolean {
+    try {
+      return this.deps.player.canPlay(join(folder, ...track.id.split('/')))
+    } catch {
+      // A broken canPlay predicate must not crash queue building; treat the
+      // track as unplayable rather than spawning blind.
+      return false
+    }
+  }
+
+  /** Tracks the detected backend can actually play, judged against `folder`. */
+  private playableTracks(tracks: TrackMeta[], folder: string): TrackMeta[] {
+    return tracks.filter((t) => this.canPlayTrack(folder, t))
+  }
+
+  /**
+   * Queue candidates: playable tracks only, plus — when a start track was
+   * explicitly chosen — that track itself even if unplayable, so it stays
+   * first per user intent (see class comment). `createQueue` still throws
+   * 'unknown track' for an id absent from the library.
+   */
+  private queueSourceTracks(
+    tracks: TrackMeta[],
+    folder: string,
+    startTrackId?: string | null,
+  ): TrackMeta[] {
+    const playable = this.playableTracks(tracks, folder)
+    if (startTrackId == null) return playable
+    if (playable.some((t) => t.id === startTrackId)) return playable
+    const start = tracks.find((t) => t.id === startTrackId)
+    return start ? [...playable, start] : playable
   }
 
   private commitLibrary(folder: string, tracks: TrackMeta[], skipped: number): void {
@@ -337,13 +406,20 @@ export class WorkerCore {
     const effective = await this.peekEffectiveLibrary()
     const durationMin = this.settings.durationMin
     // Build (and validate) the queue before committing session state, so an
-    // unknown start track throws with the prior session untouched.
-    const queue = createQueue(effective.tracks, {
-      fillSec: durationMin * 60,
-      startTrackId: startTrackId ?? null,
-    })
+    // unknown start track throws with the prior session untouched. Queue
+    // candidates are playable-only; an explicitly selected unplayable start
+    // track is kept first (user intent, breaker-bounded).
+    const queue = createQueue(
+      this.queueSourceTracks(effective.tracks, effective.folder, startTrackId ?? null),
+      {
+        fillSec: durationMin * 60,
+        startTrackId: startTrackId ?? null,
+      },
+    )
     this.commitLibrary(effective.folder, effective.tracks, effective.skipped)
     this.sessionDurationMin = durationMin
+    this.consecutiveImmediateFailures = 0
+    this.currentTrackSegmentStartMs = null
     if (queue.length === 0) {
       this.queue = []
       this.currentIndex = -1
@@ -377,7 +453,11 @@ export class WorkerCore {
 
   /**
    * Start playback at queue[index]; a play error skips forward to the next
-   * track, giving up to idle once the queue is exhausted.
+   * track, giving up to idle once the queue is exhausted or the
+   * immediate-failure breaker trips. Queues are playable-filtered at build
+   * time, so the only known-unplayable spawn here is an explicitly selected
+   * start track; rejections from playable tracks also count toward the
+   * breaker, bounding attempts even in a long appended cycle.
    */
   private async startTrackFrom(index: number): Promise<boolean> {
     const generation = ++this.playGeneration
@@ -389,16 +469,35 @@ export class WorkerCore {
         await this.deps.player.play(this.absPath(id))
       } catch {
         if (generation !== this.playGeneration) return false
+        this.consecutiveImmediateFailures += 1
+        if (this.consecutiveImmediateFailures >= MAX_CONSECUTIVE_IMMEDIATE_FAILURES) {
+          await this.giveUpToIdle()
+          return false
+        }
         i += 1
         continue
       }
       if (generation !== this.playGeneration) return false
+      // Deliberately no failure-streak reset here: some backends spawn fine
+      // and fail only at decode time (reported via an error-ended event).
+      this.currentTrackSegmentStartMs = this.deps.now()
       this.trackStartedInPlayer = true
       this.musicPlaying = true
       this.emit()
       return true
     }
     if (generation !== this.playGeneration) return false
+    await this.giveUpToIdle()
+    return false
+  }
+
+  /**
+   * Give up on the session to idle: queue discarded, player stopped, no
+   * timer expiry and no notification. Used by queue exhaustion and by the
+   * immediate-failure breaker.
+   */
+  private async giveUpToIdle(): Promise<void> {
+    this.playGeneration += 1
     this.queue = []
     this.currentIndex = -1
     this.status = 'idle'
@@ -406,6 +505,8 @@ export class WorkerCore {
     this.remainingMs = null
     this.musicPlaying = false
     this.trackStartedInPlayer = false
+    this.consecutiveImmediateFailures = 0
+    this.currentTrackSegmentStartMs = null
     this.sessionDurationMin = this.settings.durationMin
     try {
       await this.deps.player.stop()
@@ -413,16 +514,16 @@ export class WorkerCore {
       // Best effort.
     }
     this.emit()
-    return false
   }
 
-  /** Append a reshuffled cycle filling fillSec, avoiding an immediate repeat of the current track. */
+  /** Append a reshuffled cycle of playable tracks filling fillSec, avoiding an immediate repeat of the current track. */
   private appendCycle(fillSec: number): boolean {
-    if (this.library.length === 0 || !(fillSec > 0)) return false
-    const cycle = createQueue(this.library, { fillSec })
+    const playable = this.playableTracks(this.library, this.activeFolderPath)
+    if (playable.length === 0 || !(fillSec > 0)) return false
+    const cycle = createQueue(playable, { fillSec })
     if (cycle.length === 0) return false
     const current = this.currentId()
-    if (current !== null && this.library.length > 1 && cycle[0] === current) {
+    if (current !== null && playable.length > 1 && cycle[0] === current) {
       const swapIndex = cycle.findIndex((t, idx) => idx > 0 && t !== current)
       if (swapIndex > 0) {
         const tmp = cycle[0]
@@ -460,7 +561,7 @@ export class WorkerCore {
     this.emit()
   }
 
-  private async handleEnded(): Promise<void> {
+  private async handleEnded(err?: Error): Promise<void> {
     if (this.endedAdvanceInFlight) return
     if (!this.musicPlaying) return
     if (this.status === 'playing') {
@@ -478,6 +579,28 @@ export class WorkerCore {
     }
     this.endedAdvanceInFlight = true
     try {
+      if (err != null) {
+        // Error end: an immediate failure (within the window of the current
+        // track segment start) counts toward the breaker; a late failure
+        // means the track substantially played, so the streak resets. Either
+        // way advancement continues unless the breaker trips — giving up to
+        // idle with no further spawns, expiry, or notification.
+        const startedAt = this.currentTrackSegmentStartMs
+        const immediate =
+          startedAt === null || this.deps.now() - startedAt <= IMMEDIATE_FAILURE_WINDOW_MS
+        if (immediate) {
+          this.consecutiveImmediateFailures += 1
+          if (this.consecutiveImmediateFailures >= MAX_CONSECUTIVE_IMMEDIATE_FAILURES) {
+            await this.giveUpToIdle()
+            return
+          }
+        } else {
+          this.consecutiveImmediateFailures = 0
+        }
+      } else {
+        // Natural end: a completed track breaks any failure streak.
+        this.consecutiveImmediateFailures = 0
+      }
       await this.advanceNatural()
     } catch {
       // startTrackFrom handles play errors; never let advancement throw
@@ -542,11 +665,17 @@ export class WorkerCore {
     this.endsAtEpochMs = this.deps.now() + remaining
     this.remainingMs = null
     this.status = 'playing'
+    // Manual resume is fresh user intent: clear any failure streak, and a
+    // successful resume re-anchors the track segment start.
+    this.consecutiveImmediateFailures = 0
     if (this.trackStartedInPlayer && this.currentIndex >= 0) {
       const generation = ++this.playGeneration
       try {
         await this.deps.player.resume()
-        if (generation === this.playGeneration) this.musicPlaying = true
+        if (generation === this.playGeneration) {
+          this.musicPlaying = true
+          this.currentTrackSegmentStartMs = this.deps.now()
+        }
       } catch {
         if (generation === this.playGeneration) {
           // Resume failed: restart the track via play (with skip-on-error).

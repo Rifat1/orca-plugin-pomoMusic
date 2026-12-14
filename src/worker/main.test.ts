@@ -1,5 +1,5 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { env, platform } from 'node:process'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -12,7 +12,15 @@ import type { TrackMeta } from '../protocol.ts'
 // ended-advancement tests below). mountWorker cannot inject a fake player
 // into activate(), so those tests drive the same proxy + chain + WorkerCore
 // composition directly with a fake adapter.
-const { createSerialChain, EndedSerializingPlayer } = worker
+const {
+  createSerialChain,
+  EndedSerializingPlayer,
+  supplementalPathDirs,
+  composeProbeDirs,
+  withSupplementalPathDirs,
+  probeInDirs,
+  pathProbe,
+} = worker
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'pomo-main-'))
@@ -241,6 +249,12 @@ test('worker activates with no player available', async () => {
   // win32 always resolves to the windows-media built-in; the none player is
   // only reachable where PATH probing can find nothing (darwin/linux).
   if (platform === 'win32') return
+  // Supplemental-dir probing (Finding 2) can legitimately find a Homebrew
+  // mpv/ffplay even with an empty PATH, in which case the none player is
+  // unreachable on this machine and the scenario does not apply.
+  const supplementalDirs = composeProbeDirs(platform, homedir(), '')
+  if (probeInDirs('mpv', supplementalDirs, platform)) return
+  if (probeInDirs('ffplay', supplementalDirs, platform)) return
   const savedPath = env.PATH
   env.PATH = ''
   let mounted: Awaited<ReturnType<typeof mountWorker>> | null = null
@@ -364,4 +378,94 @@ test('ended event during deactivate does not advance after stop', async () => {
   assert.equal(raw.disposeCalls, 1)
   assert.equal(raw.playCalls.length, 1)
   assert.equal(core.getState().currentTrackId, firstTrack)
+})
+
+test('supplementalPathDirs returns platform-correct dirs', () => {
+  // Literal expectations assume a POSIX host for path joining (the dev
+  // platform); win32 is asserted host-independently below via the empty list.
+  if (platform !== 'win32') {
+    assert.deepEqual(supplementalPathDirs('darwin', '/Users/test'), [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/Users/test/.local/bin',
+    ])
+    assert.deepEqual(supplementalPathDirs('linux', '/home/test'), [
+      '/usr/local/bin',
+      '/home/test/.local/bin',
+    ])
+    // No home dir: ~/.local/bin is omitted rather than invented.
+    assert.deepEqual(supplementalPathDirs('darwin', null), ['/opt/homebrew/bin', '/usr/local/bin'])
+    assert.deepEqual(supplementalPathDirs('linux', undefined), ['/usr/local/bin'])
+  }
+  assert.deepEqual(supplementalPathDirs('win32', '/Users/test'), [])
+  assert.deepEqual(supplementalPathDirs('freebsd', '/home/test'), [])
+})
+
+test('composeProbeDirs prepends supplemental dirs to PATH segments and dedupes', () => {
+  if (platform !== 'win32') {
+    assert.deepEqual(composeProbeDirs('darwin', '/Users/test', '/usr/bin:/opt/homebrew/bin:/bin'), [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/Users/test/.local/bin',
+      '/usr/bin',
+      '/bin',
+    ])
+    assert.deepEqual(composeProbeDirs('linux', '/home/test', ''), [
+      '/usr/local/bin',
+      '/home/test/.local/bin',
+    ])
+  }
+  assert.deepEqual(composeProbeDirs('win32', 'C:\\Users\\test', 'C:\\Windows;C:\\bin'), [
+    'C:\\Windows',
+    'C:\\bin',
+  ])
+})
+
+test('withSupplementalPathDirs prepends only existing supplemental dirs', () => {
+  if (platform === 'win32') return
+  const onlyBrew = (dir: string) => dir === '/opt/homebrew/bin'
+  assert.equal(
+    withSupplementalPathDirs('/usr/bin:/bin', 'darwin', '/Users/test', onlyBrew),
+    '/opt/homebrew/bin:/usr/bin:/bin',
+  )
+  // Nothing supplemental exists: PATH is unchanged apart from normalization.
+  assert.equal(
+    withSupplementalPathDirs('/usr/bin:/bin', 'darwin', '/Users/test', () => false),
+    '/usr/bin:/bin',
+  )
+  assert.equal(
+    withSupplementalPathDirs('', 'linux', '/home/test', () => true),
+    '/usr/local/bin:/home/test/.local/bin',
+  )
+  // Already-augmented PATH does not grow duplicates.
+  assert.equal(
+    withSupplementalPathDirs('/usr/local/bin:/usr/bin', 'linux', '/home/test', () => true),
+    '/usr/local/bin:/home/test/.local/bin:/usr/bin',
+  )
+})
+
+test('probe finds a binary that exists only in a supplemental dir', async () => {
+  if (platform === 'win32') return
+  await withTempDir(async (home) => {
+    const bin = join(home, '.local', 'bin')
+    await mkdir(bin, { recursive: true })
+    const exe = join(bin, 'pomo-probe-only-cmd')
+    await writeFile(exe, '#!/bin/sh\n')
+    await chmod(exe, 0o755)
+
+    // Not in any probed dir yet.
+    assert.equal(probeInDirs('pomo-probe-only-cmd', [], platform), false)
+
+    // Wire it exactly as production does in activate(): augment env.PATH
+    // with existing supplemental dirs (temp home lands in ~/.local/bin),
+    // then the real PATH probe resolves the bare command name.
+    const savedPath = env.PATH
+    try {
+      env.PATH = withSupplementalPathDirs('', platform, home)
+      assert.equal(env.PATH.split(':').includes(bin), true)
+      assert.equal(pathProbe('pomo-probe-only-cmd'), true)
+    } finally {
+      env.PATH = savedPath
+    }
+  })
 })

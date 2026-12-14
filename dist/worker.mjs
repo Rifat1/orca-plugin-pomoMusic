@@ -247,8 +247,8 @@ var require_common = __commonJS({
         }
         return debug31;
       }
-      function extend(namespace, delimiter2) {
-        const newDebug = createDebug(this.namespace + (typeof delimiter2 === "undefined" ? ":" : delimiter2) + namespace);
+      function extend(namespace, delimiter) {
+        const newDebug = createDebug(this.namespace + (typeof delimiter === "undefined" ? ":" : delimiter) + namespace);
         newDebug.log = this.log;
         return newDebug;
       }
@@ -10270,7 +10270,8 @@ var init_WavPackParser = __esm({
 
 // src/worker/main.ts
 import { accessSync, constants as constants3, statSync } from "node:fs";
-import { delimiter, join as join4 } from "node:path";
+import { homedir } from "node:os";
+import { join as join4 } from "node:path";
 import { env, platform } from "node:process";
 
 // src/worker/core.ts
@@ -10341,10 +10342,12 @@ var DEFAULT_SETTINGS = {
   durationMin: 10,
   pauseMusicAtEnd: true
 };
+var IMMEDIATE_FAILURE_WINDOW_MS = 1e3;
+var MAX_CONSECUTIVE_IMMEDIATE_FAILURES = 3;
 var WorkerCore = class {
   constructor(deps) {
     this.deps = deps;
-    this.deps.player.onEnded(() => this.handleEnded());
+    this.deps.player.onEnded((err) => this.handleEnded(err));
   }
   settings = { ...DEFAULT_SETTINGS };
   activeFolderPath = "";
@@ -10367,6 +10370,11 @@ var WorkerCore = class {
   // play() resolution cannot resurrect stale state.
   playGeneration = 0;
   endedAdvanceInFlight = false;
+  // Consecutive immediate failures (see class comment); reset on natural or
+  // late ends, manual navigation, resume, and fresh sessions.
+  consecutiveImmediateFailures = 0;
+  // Segment start of the current track: last successful play() or resume().
+  currentTrackSegmentStartMs = null;
   async init() {
     const loaded = await this.deps.loadSettings();
     this.settings = { ...loaded };
@@ -10467,6 +10475,7 @@ var WorkerCore = class {
   }
   async next() {
     if (this.currentIndex < 0 || this.queue.length === 0) return this.getState();
+    this.consecutiveImmediateFailures = 0;
     if (this.currentIndex < this.queue.length - 1) {
       this.currentIndex += 1;
       if (this.status === "playing" || this.musicPlaying) {
@@ -10493,6 +10502,7 @@ var WorkerCore = class {
   }
   async previous() {
     if (this.currentIndex < 0 || this.queue.length === 0) return this.getState();
+    this.consecutiveImmediateFailures = 0;
     if (this.currentIndex > 0) this.currentIndex -= 1;
     if (this.status === "playing" || this.musicPlaying) {
       await this.startTrackFrom(this.currentIndex);
@@ -10520,6 +10530,8 @@ var WorkerCore = class {
     this.remainingMs = null;
     this.musicPlaying = false;
     this.trackStartedInPlayer = false;
+    this.consecutiveImmediateFailures = 0;
+    this.currentTrackSegmentStartMs = null;
     this.sessionDurationMin = this.settings.durationMin;
     if (hadSession) {
       try {
@@ -10537,9 +10549,13 @@ var WorkerCore = class {
         0,
         this.endsAtEpochMs !== null ? (this.endsAtEpochMs - this.deps.now()) / 1e3 : 0
       ) : (this.remainingMs ?? 0) / 1e3;
-      const queue = createQueue(this.library, { fillSec, startTrackId: trackId });
+      const queue = createQueue(this.queueSourceTracks(this.library, this.activeFolderPath, trackId), {
+        fillSec,
+        startTrackId: trackId
+      });
       this.queue = queue;
       this.currentIndex = 0;
+      this.consecutiveImmediateFailures = 0;
       if (this.status === "playing") {
         await this.startTrackFrom(0);
       } else {
@@ -10569,6 +10585,30 @@ var WorkerCore = class {
   absPath(id) {
     return join(this.activeFolderPath, ...id.split("/"));
   }
+  canPlayTrack(folder, track) {
+    try {
+      return this.deps.player.canPlay(join(folder, ...track.id.split("/")));
+    } catch {
+      return false;
+    }
+  }
+  /** Tracks the detected backend can actually play, judged against `folder`. */
+  playableTracks(tracks, folder) {
+    return tracks.filter((t) => this.canPlayTrack(folder, t));
+  }
+  /**
+   * Queue candidates: playable tracks only, plus — when a start track was
+   * explicitly chosen — that track itself even if unplayable, so it stays
+   * first per user intent (see class comment). `createQueue` still throws
+   * 'unknown track' for an id absent from the library.
+   */
+  queueSourceTracks(tracks, folder, startTrackId) {
+    const playable = this.playableTracks(tracks, folder);
+    if (startTrackId == null) return playable;
+    if (playable.some((t) => t.id === startTrackId)) return playable;
+    const start = tracks.find((t) => t.id === startTrackId);
+    return start ? [...playable, start] : playable;
+  }
   commitLibrary(folder, tracks, skipped) {
     this.activeFolderPath = folder;
     this.library = tracks;
@@ -10593,12 +10633,17 @@ var WorkerCore = class {
     const hadPlayerTrack = this.musicPlaying || this.trackStartedInPlayer;
     const effective = await this.peekEffectiveLibrary();
     const durationMin = this.settings.durationMin;
-    const queue = createQueue(effective.tracks, {
-      fillSec: durationMin * 60,
-      startTrackId: startTrackId ?? null
-    });
+    const queue = createQueue(
+      this.queueSourceTracks(effective.tracks, effective.folder, startTrackId ?? null),
+      {
+        fillSec: durationMin * 60,
+        startTrackId: startTrackId ?? null
+      }
+    );
     this.commitLibrary(effective.folder, effective.tracks, effective.skipped);
     this.sessionDurationMin = durationMin;
+    this.consecutiveImmediateFailures = 0;
+    this.currentTrackSegmentStartMs = null;
     if (queue.length === 0) {
       this.queue = [];
       this.currentIndex = -1;
@@ -10630,7 +10675,11 @@ var WorkerCore = class {
   }
   /**
    * Start playback at queue[index]; a play error skips forward to the next
-   * track, giving up to idle once the queue is exhausted.
+   * track, giving up to idle once the queue is exhausted or the
+   * immediate-failure breaker trips. Queues are playable-filtered at build
+   * time, so the only known-unplayable spawn here is an explicitly selected
+   * start track; rejections from playable tracks also count toward the
+   * breaker, bounding attempts even in a long appended cycle.
    */
   async startTrackFrom(index) {
     const generation = ++this.playGeneration;
@@ -10642,16 +10691,32 @@ var WorkerCore = class {
         await this.deps.player.play(this.absPath(id));
       } catch {
         if (generation !== this.playGeneration) return false;
+        this.consecutiveImmediateFailures += 1;
+        if (this.consecutiveImmediateFailures >= MAX_CONSECUTIVE_IMMEDIATE_FAILURES) {
+          await this.giveUpToIdle();
+          return false;
+        }
         i += 1;
         continue;
       }
       if (generation !== this.playGeneration) return false;
+      this.currentTrackSegmentStartMs = this.deps.now();
       this.trackStartedInPlayer = true;
       this.musicPlaying = true;
       this.emit();
       return true;
     }
     if (generation !== this.playGeneration) return false;
+    await this.giveUpToIdle();
+    return false;
+  }
+  /**
+   * Give up on the session to idle: queue discarded, player stopped, no
+   * timer expiry and no notification. Used by queue exhaustion and by the
+   * immediate-failure breaker.
+   */
+  async giveUpToIdle() {
+    this.playGeneration += 1;
     this.queue = [];
     this.currentIndex = -1;
     this.status = "idle";
@@ -10659,21 +10724,23 @@ var WorkerCore = class {
     this.remainingMs = null;
     this.musicPlaying = false;
     this.trackStartedInPlayer = false;
+    this.consecutiveImmediateFailures = 0;
+    this.currentTrackSegmentStartMs = null;
     this.sessionDurationMin = this.settings.durationMin;
     try {
       await this.deps.player.stop();
     } catch {
     }
     this.emit();
-    return false;
   }
-  /** Append a reshuffled cycle filling fillSec, avoiding an immediate repeat of the current track. */
+  /** Append a reshuffled cycle of playable tracks filling fillSec, avoiding an immediate repeat of the current track. */
   appendCycle(fillSec) {
-    if (this.library.length === 0 || !(fillSec > 0)) return false;
-    const cycle = createQueue(this.library, { fillSec });
+    const playable = this.playableTracks(this.library, this.activeFolderPath);
+    if (playable.length === 0 || !(fillSec > 0)) return false;
+    const cycle = createQueue(playable, { fillSec });
     if (cycle.length === 0) return false;
     const current = this.currentId();
-    if (current !== null && this.library.length > 1 && cycle[0] === current) {
+    if (current !== null && playable.length > 1 && cycle[0] === current) {
       const swapIndex = cycle.findIndex((t, idx) => idx > 0 && t !== current);
       if (swapIndex > 0) {
         const tmp = cycle[0];
@@ -10704,7 +10771,7 @@ var WorkerCore = class {
     this.trackStartedInPlayer = false;
     this.emit();
   }
-  async handleEnded() {
+  async handleEnded(err) {
     if (this.endedAdvanceInFlight) return;
     if (!this.musicPlaying) return;
     if (this.status === "playing") {
@@ -10717,6 +10784,21 @@ var WorkerCore = class {
     }
     this.endedAdvanceInFlight = true;
     try {
+      if (err != null) {
+        const startedAt = this.currentTrackSegmentStartMs;
+        const immediate = startedAt === null || this.deps.now() - startedAt <= IMMEDIATE_FAILURE_WINDOW_MS;
+        if (immediate) {
+          this.consecutiveImmediateFailures += 1;
+          if (this.consecutiveImmediateFailures >= MAX_CONSECUTIVE_IMMEDIATE_FAILURES) {
+            await this.giveUpToIdle();
+            return;
+          }
+        } else {
+          this.consecutiveImmediateFailures = 0;
+        }
+      } else {
+        this.consecutiveImmediateFailures = 0;
+      }
       await this.advanceNatural();
     } catch {
     } finally {
@@ -10769,11 +10851,15 @@ var WorkerCore = class {
     this.endsAtEpochMs = this.deps.now() + remaining;
     this.remainingMs = null;
     this.status = "playing";
+    this.consecutiveImmediateFailures = 0;
     if (this.trackStartedInPlayer && this.currentIndex >= 0) {
       const generation = ++this.playGeneration;
       try {
         await this.deps.player.resume();
-        if (generation === this.playGeneration) this.musicPlaying = true;
+        if (generation === this.playGeneration) {
+          this.musicPlaying = true;
+          this.currentTrackSegmentStartMs = this.deps.now();
+        }
       } catch {
         if (generation === this.playGeneration) {
           await this.startTrackFrom(this.currentIndex);
@@ -16303,33 +16389,74 @@ var NoPlayerAdapter = class {
   dispose() {
   }
 };
-function isExecutableFile(path) {
+function isExecutableFile(path, platformName = platform) {
   try {
     if (!statSync(path).isFile()) return false;
-    accessSync(path, platform === "win32" ? constants3.F_OK : constants3.X_OK);
+    accessSync(path, platformName === "win32" ? constants3.F_OK : constants3.X_OK);
     return true;
   } catch {
     return false;
   }
 }
-function pathProbe(command) {
-  const pathValue = env.PATH ?? "";
-  if (!pathValue) return false;
-  const dirs = pathValue.split(delimiter).filter((dir) => dir.length > 0);
-  if (platform === "win32") {
+function isDirectory(dir) {
+  try {
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function safeHomedir() {
+  try {
+    return homedir() || null;
+  } catch {
+    return null;
+  }
+}
+function pathSeparatorFor(platformName) {
+  return platformName === "win32" ? ";" : ":";
+}
+function supplementalPathDirs(platformName, homeDir) {
+  const homeBin = homeDir ? join4(homeDir, ".local", "bin") : null;
+  switch (platformName) {
+    case "darwin":
+      return ["/opt/homebrew/bin", "/usr/local/bin", ...homeBin ? [homeBin] : []];
+    case "linux":
+      return ["/usr/local/bin", ...homeBin ? [homeBin] : []];
+    default:
+      return [];
+  }
+}
+function composeProbeDirs(platformName, homeDir, pathValue) {
+  const fromPath = pathValue.split(pathSeparatorFor(platformName)).filter((dir) => dir.length > 0);
+  return [.../* @__PURE__ */ new Set([...supplementalPathDirs(platformName, homeDir), ...fromPath])];
+}
+function withSupplementalPathDirs(pathValue, platformName, homeDir, exists = isDirectory) {
+  const separator = pathSeparatorFor(platformName);
+  const existingSupplemental = supplementalPathDirs(platformName, homeDir).filter(
+    (dir) => exists(dir)
+  );
+  const fromPath = pathValue.split(separator).filter((dir) => dir.length > 0);
+  return [.../* @__PURE__ */ new Set([...existingSupplemental, ...fromPath])].join(separator);
+}
+function probeInDirs(command, dirs, platformName) {
+  if (platformName === "win32") {
     const extensions2 = (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").map((ext) => ext.trim().toLowerCase()).filter(Boolean);
     const names = [command, ...extensions2.map((ext) => `${command}${ext}`)];
     for (const dir of dirs) {
       for (const name of names) {
-        if (isExecutableFile(join4(dir, name))) return true;
+        if (isExecutableFile(join4(dir, name), platformName)) return true;
       }
     }
     return false;
   }
   for (const dir of dirs) {
-    if (isExecutableFile(join4(dir, command))) return true;
+    if (isExecutableFile(join4(dir, command), platformName)) return true;
   }
   return false;
+}
+function pathProbe(command) {
+  const dirs = composeProbeDirs(platform, safeHomedir(), env.PATH ?? "");
+  return probeInDirs(command, dirs, platform);
 }
 async function loadSettings(orca) {
   try {
@@ -16429,6 +16556,10 @@ function activate(orca) {
   const serial = createSerialChain();
   const enqueue = serial.enqueue;
   let acceptingEnded = true;
+  try {
+    env.PATH = withSupplementalPathDirs(env.PATH ?? "", platform, safeHomedir());
+  } catch {
+  }
   const detectedPlayer = detectPlayer(pathProbe, platform) ?? new NoPlayerAdapter();
   const player = new EndedSerializingPlayer(
     detectedPlayer,
@@ -16637,9 +16768,14 @@ async function deactivate() {
 }
 export {
   EndedSerializingPlayer,
+  composeProbeDirs,
   createSerialChain,
   deactivate,
-  activate as default
+  activate as default,
+  pathProbe,
+  probeInDirs,
+  supplementalPathDirs,
+  withSupplementalPathDirs
 };
 /*! Bundled license information:
 

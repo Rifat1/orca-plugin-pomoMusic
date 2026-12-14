@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { WorkerCore } from './core.ts'
+import { MAX_CONSECUTIVE_IMMEDIATE_FAILURES, WorkerCore } from './core.ts'
 import type { PlayerAdapter } from './player.ts'
 import type { StateSnapshot, StoredSettings, TrackMeta } from '../protocol.ts'
 
@@ -12,13 +12,14 @@ class FakePlayer implements PlayerAdapter {
   stopCalls = 0
   position = 0
   rejectNextPlays = 0
+  canPlayImpl: ((path: string) => boolean) | null = null
   private endedCb: ((err?: Error) => void) | null = null
 
   unplayableExtensions(): string[] {
     return []
   }
-  canPlay(_path: string): boolean {
-    return true
+  canPlay(path: string): boolean {
+    return this.canPlayImpl ? this.canPlayImpl(path) : true
   }
   async play(path: string): Promise<void> {
     this.playCalls.push(path)
@@ -73,9 +74,11 @@ function makeHarness(
     settings?: Partial<StoredSettings>
     libraries?: Record<string, TrackMeta[]>
     onStateThrow?: boolean
+    canPlay?: (path: string) => boolean
   } = {},
 ): Harness {
   const player = new FakePlayer()
+  if (opts.canPlay) player.canPlayImpl = opts.canPlay
   let nowMs = 1_000_000
   let stored: StoredSettings = {
     folderPath: '/music',
@@ -591,4 +594,170 @@ test('play with an empty library stays idle', async () => {
   assert.equal(state.status, 'idle')
   assert.equal(state.endsAtEpochMs, null)
   assert.equal(h.player.playCalls.length, 0)
+})
+
+test('play excludes unplayable tracks from the queue while the library snapshot stays full', async () => {
+  const h = makeHarness({
+    libraries: {
+      '/music': [track('a.mp3'), track('b.ogg'), track('c.mp3'), track('d.ogg')],
+    },
+    canPlay: (p) => !p.endsWith('.ogg'),
+  })
+  const init = await h.core.init()
+  // Display library is the full scanned library, unplayable tracks included.
+  assert.deepEqual(
+    init.library.map((t) => t.id),
+    ['a.mp3', 'b.ogg', 'c.mp3', 'd.ogg'],
+  )
+  const playing = await h.core.play()
+  assert.equal(playing.status, 'playing')
+  assert.equal(playing.currentTrackId?.endsWith('.mp3'), true)
+  // Advance naturally several times (past the first queue into appended
+  // cycles): no spawn may ever target an unplayable track.
+  for (let i = 0; i < 4; i += 1) {
+    h.player.emitEnded()
+    await flush()
+  }
+  const state = h.core.getState()
+  assert.equal(state.status, 'playing')
+  assert.equal(h.player.playCalls.length, 5)
+  assert.equal(
+    h.player.playCalls.every((p) => p.endsWith('.mp3')),
+    true,
+  )
+  assert.equal(state.library.length, 4)
+})
+
+test('all-unplayable library settles to idle on play with bounded (zero) play attempts', async () => {
+  const h = makeHarness({
+    libraries: { '/music': [track('a.ogg'), track('b.ogg')] },
+    canPlay: (p) => !p.endsWith('.ogg'),
+  })
+  const init = await h.core.init()
+  assert.equal(init.library.length, 2)
+  const state = await h.core.play()
+  assert.equal(state.status, 'idle')
+  assert.equal(state.currentTrackId, null)
+  assert.equal(state.endsAtEpochMs, null)
+  // Known-unplayable candidates are filtered before any spawn.
+  assert.equal(h.player.playCalls.length, 0)
+  assert.equal(h.player.playCalls.length <= MAX_CONSECUTIVE_IMMEDIATE_FAILURES, true)
+  assert.equal(h.notifications.length, 0)
+  // No timer expiry lurking behind the idle state either.
+  h.advance(600_000)
+  h.core.tick()
+  assert.equal(h.core.getState().status, 'idle')
+  assert.equal(h.notifications.length, 0)
+  assert.equal(h.player.playCalls.length, 0)
+})
+
+test('explicitly selected unplayable track stays first, then advances to playable tracks', async () => {
+  const h = makeHarness({
+    libraries: { '/music': [track('a.mp3'), track('b.ogg'), track('c.mp3')] },
+    canPlay: (p) => !p.endsWith('.ogg'),
+  })
+  await h.core.init()
+  const state = await h.core.selectTrack('b.ogg')
+  // User intent: the selected track goes first despite being unplayable.
+  assert.equal(state.status, 'playing')
+  assert.equal(state.currentTrackId, 'b.ogg')
+  assert.equal(h.player.playCalls[0], '/music/b.ogg')
+  // Its immediate error end advances into the playable-filtered queue
+  // (one bounded failure, below the breaker threshold).
+  h.player.emitEnded(new Error('cannot decode'))
+  await flush()
+  const after = h.core.getState()
+  assert.equal(after.status, 'playing')
+  assert.equal(after.currentTrackId?.endsWith('.mp3'), true)
+  assert.equal(h.player.playCalls[1].endsWith('.mp3'), true)
+  assert.equal(h.notifications.length, 0)
+})
+
+test('error-ended advances below threshold like natural end, and natural end resets the failure streak', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.play()
+  // Immediate error end (frozen fake clock): streak 1, still advances.
+  h.player.emitEnded(new Error('decode failed'))
+  await flush()
+  assert.equal(h.core.getState().status, 'playing')
+  assert.equal(h.player.playCalls.length, 2)
+  // Natural end: advances and resets the streak.
+  h.player.emitEnded()
+  await flush()
+  assert.equal(h.player.playCalls.length, 3)
+  // Two more immediate errors: streak reaches only 2 thanks to the reset
+  // (without it the second of these would be the third and trip the breaker).
+  h.player.emitEnded(new Error('decode failed'))
+  await flush()
+  h.player.emitEnded(new Error('decode failed'))
+  await flush()
+  const state = h.core.getState()
+  assert.equal(state.status, 'playing')
+  assert.equal(h.player.playCalls.length, 5)
+  assert.equal(h.notifications.length, 0)
+})
+
+test('consecutive immediate error ends trip the breaker to idle with bounded spawns and no notification', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.play()
+  assert.equal(h.player.playCalls.length, 1)
+  for (let i = 0; i < MAX_CONSECUTIVE_IMMEDIATE_FAILURES; i += 1) {
+    h.player.emitEnded(new Error('decode failed'))
+    await flush()
+  }
+  const state = h.core.getState()
+  assert.equal(state.status, 'idle')
+  assert.equal(state.currentTrackId, null)
+  assert.equal(state.endsAtEpochMs, null)
+  // Play attempts bounded by the threshold: initial play + advances up to
+  // the tripping error, and no respawn after tripping.
+  assert.equal(h.player.playCalls.length, MAX_CONSECUTIVE_IMMEDIATE_FAILURES)
+  assert.equal(h.player.stopCalls, 1)
+  assert.equal(h.notifications.length, 0)
+  h.player.emitEnded(new Error('decode failed'))
+  await flush()
+  assert.equal(h.player.playCalls.length, MAX_CONSECUTIVE_IMMEDIATE_FAILURES)
+  // Giving up to idle is not a timer expiry: ticking past the old deadline
+  // must not finish or notify.
+  h.advance(600_000)
+  h.core.tick()
+  assert.equal(h.core.getState().status, 'idle')
+  assert.equal(h.notifications.length, 0)
+})
+
+test('error end after the immediate window does not count toward the breaker', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.play()
+  // First track plays for 2s (fake clock), then errors: not immediate.
+  h.advance(2_000)
+  h.player.emitEnded(new Error('late failure'))
+  await flush()
+  assert.equal(h.player.playCalls.length, 2)
+  // Two immediate errors on the following tracks: streak 2, still playing.
+  // (Had the late error counted, the streak would be 3 here and tripped.)
+  h.player.emitEnded(new Error('decode failed'))
+  await flush()
+  h.player.emitEnded(new Error('decode failed'))
+  await flush()
+  const state = h.core.getState()
+  assert.equal(state.status, 'playing')
+  assert.equal(h.player.playCalls.length, 4)
+  assert.equal(h.notifications.length, 0)
+})
+
+test('consecutive play rejections trip the breaker instead of spawning through a long queue', async () => {
+  const tracks = Array.from({ length: 10 }, (_, i) => track(`t${i}.mp3`, 10))
+  const h = makeHarness({ libraries: { '/music': tracks } })
+  await h.core.init()
+  h.player.rejectNextPlays = 99
+  const state = await h.core.play()
+  assert.equal(state.status, 'idle')
+  assert.equal(state.currentTrackId, null)
+  // The built queue holds ~60 entries; the breaker stops at the threshold.
+  assert.equal(h.player.playCalls.length, MAX_CONSECUTIVE_IMMEDIATE_FAILURES)
+  assert.equal(h.player.stopCalls, 1)
+  assert.equal(h.notifications.length, 0)
 })

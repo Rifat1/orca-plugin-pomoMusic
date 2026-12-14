@@ -1,5 +1,6 @@
 import { accessSync, constants, statSync } from 'node:fs'
-import { delimiter, join } from 'node:path'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { env, platform } from 'node:process'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { StateSnapshot, StoredSettings } from '../protocol.ts'
@@ -54,26 +55,99 @@ class NoPlayerAdapter implements PlayerAdapter {
   dispose(): void {}
 }
 
-function isExecutableFile(path: string): boolean {
+function isExecutableFile(path: string, platformName: string = platform): boolean {
   try {
     if (!statSync(path).isFile()) return false
-    accessSync(path, platform === 'win32' ? constants.F_OK : constants.X_OK)
+    accessSync(path, platformName === 'win32' ? constants.F_OK : constants.X_OK)
     return true
   } catch {
     return false
   }
 }
 
+function isDirectory(dir: string): boolean {
+  try {
+    return statSync(dir).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function safeHomedir(): string | null {
+  try {
+    return homedir() || null
+  } catch {
+    return null
+  }
+}
+
+function pathSeparatorFor(platformName: string): string {
+  return platformName === 'win32' ? ';' : ':'
+}
+
 /**
- * Real PATH probe for `detectPlayer`: synchronous filesystem scan of the
- * PATH directories (no shell spawn). Empty PATH segments are skipped rather
- * than treated as the current directory.
+ * Well-known bin dirs a Finder/Dock-launched worker's PATH may miss (e.g.
+ * Homebrew on Apple Silicon: launchd PATH has no /opt/homebrew/bin).
+ * win32 needs none: its backend requires no PATH probe.
  */
-function pathProbe(command: string): boolean {
-  const pathValue = env.PATH ?? ''
-  if (!pathValue) return false
-  const dirs = pathValue.split(delimiter).filter((dir) => dir.length > 0)
-  if (platform === 'win32') {
+export function supplementalPathDirs(
+  platformName: string,
+  homeDir: string | null | undefined,
+): string[] {
+  const homeBin = homeDir ? join(homeDir, '.local', 'bin') : null
+  switch (platformName) {
+    case 'darwin':
+      return ['/opt/homebrew/bin', '/usr/local/bin', ...(homeBin ? [homeBin] : [])]
+    case 'linux':
+      return ['/usr/local/bin', ...(homeBin ? [homeBin] : [])]
+    default:
+      return []
+  }
+}
+
+/**
+ * Probe dirs: supplemental dirs first, then PATH segments, deduped (first
+ * occurrence wins). Pure composition — existence is handled by the probe
+ * itself (a missing dir simply never matches a file).
+ */
+export function composeProbeDirs(
+  platformName: string,
+  homeDir: string | null | undefined,
+  pathValue: string,
+): string[] {
+  const fromPath = pathValue
+    .split(pathSeparatorFor(platformName))
+    .filter((dir) => dir.length > 0)
+  return [...new Set([...supplementalPathDirs(platformName, homeDir), ...fromPath])]
+}
+
+/**
+ * PATH string with existing supplemental dirs prepended, so bare-name
+ * spawns (player adapters) resolve against the same augmented set the
+ * probe scans. `exists` is injectable for tests; production passes real
+ * directory checks.
+ */
+export function withSupplementalPathDirs(
+  pathValue: string,
+  platformName: string,
+  homeDir: string | null | undefined,
+  exists: (dir: string) => boolean = isDirectory,
+): string {
+  const separator = pathSeparatorFor(platformName)
+  const existingSupplemental = supplementalPathDirs(platformName, homeDir).filter((dir) =>
+    exists(dir),
+  )
+  const fromPath = pathValue.split(separator).filter((dir) => dir.length > 0)
+  return [...new Set([...existingSupplemental, ...fromPath])].join(separator)
+}
+
+/** Synchronous filesystem scan of an explicit dir list (no shell spawn). */
+export function probeInDirs(
+  command: string,
+  dirs: readonly string[],
+  platformName: string,
+): boolean {
+  if (platformName === 'win32') {
     const extensions = (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM')
       .split(';')
       .map((ext) => ext.trim().toLowerCase())
@@ -81,15 +155,25 @@ function pathProbe(command: string): boolean {
     const names = [command, ...extensions.map((ext) => `${command}${ext}`)]
     for (const dir of dirs) {
       for (const name of names) {
-        if (isExecutableFile(join(dir, name))) return true
+        if (isExecutableFile(join(dir, name), platformName)) return true
       }
     }
     return false
   }
   for (const dir of dirs) {
-    if (isExecutableFile(join(dir, command))) return true
+    if (isExecutableFile(join(dir, command), platformName)) return true
   }
   return false
+}
+
+/**
+ * Real probe for `detectPlayer`: supplemental dirs in addition to the
+ * worker's PATH segments (see composeProbeDirs). Empty PATH segments are
+ * skipped rather than treated as the current directory.
+ */
+export function pathProbe(command: string): boolean {
+  const dirs = composeProbeDirs(platform, safeHomedir(), env.PATH ?? '')
+  return probeInDirs(command, dirs, platform)
 }
 
 async function loadSettings(orca: OrcaWorkerApi): Promise<StoredSettings> {
@@ -248,6 +332,15 @@ export default function activate(orca: OrcaWorkerApi): Promise<void> {
   const enqueue = serial.enqueue
 
   let acceptingEnded = true
+  // Prepend existing supplemental bin dirs to the worker PATH before both
+  // detection and any bare-name player spawn (adapters inherit this env),
+  // so a Finder/Dock-launched Orca still finds e.g. Homebrew mpv/ffplay.
+  // Best effort: augmentation failure must never break activation.
+  try {
+    env.PATH = withSupplementalPathDirs(env.PATH ?? '', platform, safeHomedir())
+  } catch {
+    // Detection still probes supplemental dirs via pathProbe below.
+  }
   const detectedPlayer: PlayerAdapter =
     detectPlayer(pathProbe, platform) ?? new NoPlayerAdapter()
   const player: PlayerAdapter = new EndedSerializingPlayer(

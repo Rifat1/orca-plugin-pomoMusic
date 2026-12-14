@@ -10,6 +10,8 @@ import { SUPPORTED_EXTENSIONS } from './library.ts'
 import { detectPlayer } from './player.ts'
 import { MpvPlayer } from './players/mpv.ts'
 import { FfplayPlayer } from './players/ffplay.ts'
+import { GStreamerPlayer } from './players/gstreamer.ts'
+import { WindowsMediaPlayer } from './players/windows.ts'
 
 function probeFor(present: string[]): (cmd: string) => boolean {
   return (cmd: string) => present.includes(cmd)
@@ -293,6 +295,36 @@ test('ffplay adapter toggles pause via stdin space and estimates position from p
   } finally {
     player.dispose()
   }
+})
+
+test('stdin error guard: async stdin errors after spawn do not throw (ffplay/gstreamer/windows)', async () => {
+  const fixedSpawn = (child: FakeChild) =>
+    (() => child) as unknown as typeof spawn
+
+  const ffChild = fakeChild()
+  const ffplay = new FfplayPlayer({ spawnFn: fixedSpawn(ffChild) })
+  await ffplay.play('/music/song.mp3')
+  assert.equal(ffChild.stdin.listenerCount('error') >= 1, true)
+  // Simulates EPIPE from a write racing child death: must be handled, not thrown.
+  ffChild.stdin.emit('error', new Error('EPIPE'))
+  await ffplay.pause()
+  ffplay.dispose()
+
+  const gstChild = fakeChild()
+  const gstreamer = new GStreamerPlayer({ spawnFn: fixedSpawn(gstChild) })
+  await gstreamer.play('/music/song.mp3')
+  assert.equal(gstChild.stdin.listenerCount('error') >= 1, true)
+  gstChild.stdin.emit('error', new Error('EPIPE'))
+  await gstreamer.stop()
+  gstreamer.dispose()
+
+  const winChild = fakeChild()
+  const windows = new WindowsMediaPlayer({ spawnFn: fixedSpawn(winChild) })
+  await windows.play('C:\\music\\song.mp3')
+  assert.equal(winChild.stdin.listenerCount('error') >= 1, true)
+  winChild.stdin.emit('error', new Error('EPIPE'))
+  await windows.pause()
+  windows.dispose()
 })
 
 test('dispose is safe before anything was played', () => {

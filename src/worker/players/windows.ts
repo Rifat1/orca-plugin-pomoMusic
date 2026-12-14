@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import type { PlayerAdapter } from '../player.ts'
-import { EstimatedClock, makeCanPlay, nextInstanceId } from './shared.ts'
+import { EstimatedClock, guardStdin, makeCanPlay, nextInstanceId, writeToStdin } from './shared.ts'
 import type { SpawnFn } from './shared.ts'
 
 export interface WindowsMediaPlayerOptions {
@@ -154,6 +154,7 @@ export class WindowsMediaPlayer implements PlayerAdapter {
       { stdio: ['pipe', 'pipe', 'pipe'] },
     )
     this.child = child
+    guardStdin(child)
     child.stderr?.on('data', () => {})
     child.stdout?.on('data', (chunk: Buffer) => this.handleStdout(chunk))
     child.on('error', (err) => {
@@ -211,10 +212,6 @@ export class WindowsMediaPlayer implements PlayerAdapter {
   }
 
   private writeLine(line: string): void {
-    try {
-      this.child?.stdin?.write(`${line}\n`)
-    } catch {
-      // Host already gone; its exit handler reports the end.
-    }
+    writeToStdin(this.child, `${line}\n`)
   }
 }

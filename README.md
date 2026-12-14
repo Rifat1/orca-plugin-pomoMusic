@@ -46,7 +46,7 @@ Pomo Music doesn't bundle a media player. At runtime it detects a player backend
 
 For full format coverage, install [mpv](https://mpv.io/) or ffmpeg (which provides `ffplay`) — either plays every format Pomo Music recognizes.
 
-On macOS it works zero-install via the built-in `afplay` for mp3/aac/wav/flac (and m4a/aiff/aiff variants), but ogg/opus/wma need mpv or ffplay there. If no player is found, the panel names the missing backend instead of failing silently.
+On macOS it works zero-install via the built-in `afplay` for mp3/aac/wav/flac (and m4a/aif/aiff variants), but ogg/opus/wma need mpv or ffplay there. If no player is found, the panel names the missing backend instead of failing silently.
 
 ## Supported formats
 

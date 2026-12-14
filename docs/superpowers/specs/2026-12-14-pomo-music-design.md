@@ -1,6 +1,6 @@
 # Pomo Music — Orca plugin design
 
-Date: 2026-12-14 · Status: draft for approval · Repo: `orca-plugin-pomoMusic` (empty apart from initial commit)
+Date: 2026-12-14 · Status: approved · Repo: `orca-plugin-pomoMusic` (empty apart from initial commit)
 
 ## Intent and why
 

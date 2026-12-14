@@ -1,27 +1,401 @@
+import { accessSync, constants, statSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
+import { env, platform } from 'node:process'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { StateSnapshot } from '../protocol'
+import type { StateSnapshot, StoredSettings } from '../protocol.ts'
+import { WorkerCore } from './core.ts'
+import { scanLibrary, validateFolder } from './library.ts'
+import { detectPlayer } from './player.ts'
+import type { PlayerAdapter } from './player.ts'
 
-function defaultSnapshot(): StateSnapshot {
-  const durationMin = 10
-  return {
-    status: 'idle',
-    settings: {
-      folderPath: '',
-      durationMin,
-      pauseMusicAtEnd: true,
-    },
-    activeFolderPath: '',
-    sessionDurationMin: durationMin,
-    library: [],
-    currentTrackId: null,
-    positionSec: 0,
-    endsAtEpochMs: null,
-    remainingSec: durationMin * 60,
-    skippedCount: 0,
-    player: { kind: 'none', degraded: [] },
+const STATUS_BAR_ID = 'countdown'
+const DEFAULT_DURATION_MIN = 10
+const POST_INTERVAL_MS = 1000
+
+const DEFAULT_SETTINGS: StoredSettings = {
+  folderPath: '',
+  durationMin: DEFAULT_DURATION_MIN,
+  pauseMusicAtEnd: true,
+}
+
+/** Player used when PATH probing finds no backend: defined `kind: 'none'` handling. */
+class NoPlayerAdapter implements PlayerAdapter {
+  readonly kind = 'none'
+  readonly id = 'none'
+
+  unplayableExtensions(): string[] {
+    // No backend at all: the panel takes its dedicated kind === 'none'
+    // branch, so degraded stays empty by definition.
+    return []
+  }
+
+  canPlay(): boolean {
+    return false
+  }
+
+  async play(): Promise<void> {
+    throw new Error(
+      'No media player available. Install mpv or ffmpeg (macOS also works zero-install via afplay).',
+    )
+  }
+
+  async pause(): Promise<void> {}
+
+  async resume(): Promise<void> {}
+
+  async stop(): Promise<void> {}
+
+  positionSec(): number {
+    return 0
+  }
+
+  onEnded(_cb: (err?: Error) => void): void {}
+
+  dispose(): void {}
+}
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false
+    accessSync(path, platform === 'win32' ? constants.F_OK : constants.X_OK)
+    return true
+  } catch {
+    return false
   }
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
-  orca.panels.handle('getState', () => defaultSnapshot())
+/**
+ * Real PATH probe for `detectPlayer`: synchronous filesystem scan of the
+ * PATH directories (no shell spawn). Empty PATH segments are skipped rather
+ * than treated as the current directory.
+ */
+function pathProbe(command: string): boolean {
+  const pathValue = env.PATH ?? ''
+  if (!pathValue) return false
+  const dirs = pathValue.split(delimiter).filter((dir) => dir.length > 0)
+  if (platform === 'win32') {
+    const extensions = (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM')
+      .split(';')
+      .map((ext) => ext.trim().toLowerCase())
+      .filter(Boolean)
+    const names = [command, ...extensions.map((ext) => `${command}${ext}`)]
+    for (const dir of dirs) {
+      for (const name of names) {
+        if (isExecutableFile(join(dir, name))) return true
+      }
+    }
+    return false
+  }
+  for (const dir of dirs) {
+    if (isExecutableFile(join(dir, command))) return true
+  }
+  return false
+}
+
+async function loadSettings(orca: OrcaWorkerApi): Promise<StoredSettings> {
+  try {
+    const [folderPath, durationMin, pauseMusicAtEnd] = await Promise.all([
+      orca.storage.get('folderPath'),
+      orca.storage.get('durationMin'),
+      orca.storage.get('pauseMusicAtEnd'),
+    ])
+    return {
+      folderPath: typeof folderPath === 'string' ? folderPath : '',
+      durationMin:
+        typeof durationMin === 'number' && Number.isFinite(durationMin) && durationMin > 0
+          ? durationMin
+          : DEFAULT_DURATION_MIN,
+      pauseMusicAtEnd: typeof pauseMusicAtEnd === 'boolean' ? pauseMusicAtEnd : true,
+    }
+  } catch {
+    return { ...DEFAULT_SETTINGS }
+  }
+}
+
+async function saveSettings(orca: OrcaWorkerApi, settings: StoredSettings): Promise<void> {
+  await orca.storage.set('folderPath', settings.folderPath)
+  await orca.storage.set('durationMin', settings.durationMin)
+  await orca.storage.set('pauseMusicAtEnd', settings.pauseMusicAtEnd)
+}
+
+function formatCountdown(totalSec: number): string {
+  const sec = Math.max(0, Math.floor(totalSec))
+  const mm = String(Math.floor(sec / 60)).padStart(2, '0')
+  const ss = String(sec % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
+function plainError(err: unknown): Error {
+  const message = err instanceof Error ? err.message : String(err)
+  return new Error(message || 'Action failed')
+}
+
+interface ActiveWorker {
+  player: PlayerAdapter
+  clearTimers: () => void
+  settleChain: () => Promise<void>
+}
+
+let activeWorker: ActiveWorker | null = null
+
+export default function activate(orca: OrcaWorkerApi): Promise<void> {
+  const player: PlayerAdapter = detectPlayer(pathProbe, platform) ?? new NoPlayerAdapter()
+
+  // --- serialization chain (binding ruling B) ------------------------------
+  // Every WorkerCore call (panel handlers, the 1s tick, init) runs through
+  // this single promise chain so panel requests cannot interleave core
+  // awaits with each other or with the ticker.
+  let chain: Promise<void> = Promise.resolve()
+  function enqueue<T>(task: () => Promise<T> | T): Promise<T> {
+    const run = chain.then(task)
+    chain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+  function serialized<T>(task: () => Promise<T> | T): Promise<T> {
+    return enqueue(task).catch((err: unknown) => {
+      throw plainError(err)
+    })
+  }
+
+  // --- state posts (coalesced; immediate on transport/track changes) -------
+  let lastPosted: StateSnapshot | null = null
+  let lastPostedAt = 0
+  let pendingPost: StateSnapshot | null = null
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null
+
+  function deliverPost(snapshot: StateSnapshot): void {
+    lastPosted = snapshot
+    lastPostedAt = Date.now()
+    pendingPost = null
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer)
+      pendingTimer = null
+    }
+    try {
+      orca.panels.post('state', snapshot)
+    } catch {
+      // No open panel (or post refused): the session lives in the core.
+    }
+  }
+
+  function isImmediateChange(prev: StateSnapshot, next: StateSnapshot): boolean {
+    return (
+      prev.status !== next.status ||
+      prev.currentTrackId !== next.currentTrackId ||
+      prev.activeFolderPath !== next.activeFolderPath ||
+      prev.sessionDurationMin !== next.sessionDurationMin ||
+      prev.skippedCount !== next.skippedCount ||
+      prev.endsAtEpochMs !== next.endsAtEpochMs ||
+      JSON.stringify(prev.settings) !== JSON.stringify(next.settings) ||
+      JSON.stringify(prev.library) !== JSON.stringify(next.library) ||
+      JSON.stringify(prev.player) !== JSON.stringify(next.player)
+    )
+  }
+
+  function postState(snapshot: StateSnapshot): void {
+    // The core emits twice per track start with an identical snapshot;
+    // an exact duplicate of the last post is dropped.
+    if (lastPosted !== null && JSON.stringify(snapshot) === JSON.stringify(lastPosted)) {
+      pendingPost = null
+      return
+    }
+    if (lastPosted === null || isImmediateChange(lastPosted, snapshot)) {
+      deliverPost(snapshot)
+      return
+    }
+    // Routine updates (remaining/position only): coalesce to at most 1 Hz
+    // with a trailing post carrying the latest snapshot.
+    pendingPost = snapshot
+    const now = Date.now()
+    if (now - lastPostedAt >= POST_INTERVAL_MS) {
+      deliverPost(snapshot)
+      return
+    }
+    if (pendingTimer === null) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null
+        if (pendingPost !== null) deliverPost(pendingPost)
+      }, POST_INTERVAL_MS - (now - lastPostedAt))
+      pendingTimer.unref?.()
+    }
+  }
+
+  // --- status bar ------------------------------------------------------------
+  // Start unmatched so the first idle snapshot re-syncs the item (the host
+  // keeps its text across a worker restart; only Orca restarts clear it).
+  let lastStatusBarKey = ''
+  function updateStatusBar(snapshot: StateSnapshot): void {
+    let text = ''
+    let icon: 'play' | 'pause' = 'play'
+    if (snapshot.status === 'playing') {
+      text = formatCountdown(snapshot.remainingSec)
+      icon = 'play'
+    } else if (snapshot.status === 'paused') {
+      text = formatCountdown(snapshot.remainingSec)
+      icon = 'pause'
+    }
+    // finished/idle: reset to the manifest's display-first item.
+    const key = `${icon}|${text}`
+    if (key === lastStatusBarKey) return
+    lastStatusBarKey = key
+    void orca.host
+      .call('statusBar.update', { id: STATUS_BAR_ID, text, icon, tooltip: 'Pomo Music' })
+      .catch(() => {})
+  }
+
+  const core = new WorkerCore({
+    player,
+    now: Date.now,
+    loadSettings: () => loadSettings(orca),
+    saveSettings: (settings) => saveSettings(orca, settings),
+    scan: (folder) => scanLibrary(folder),
+    onState: (snapshot) => {
+      postState(snapshot)
+      updateStatusBar(snapshot)
+    },
+    notify: (title, body) => {
+      void orca.host
+        .call('notifications.show', body === undefined ? { title } : { title, body })
+        .catch(() => {})
+    },
+  })
+
+  let timer: ReturnType<typeof setInterval> | null = null
+  let tickQueued = false
+
+  function clearTimers(): void {
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+    }
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer)
+      pendingTimer = null
+    }
+    pendingPost = null
+  }
+
+  // --- panel handlers (all protocol names, delegating to the core) ---------
+  orca.panels.handle('getState', () => serialized(() => core.getState()))
+  orca.panels.handle('setFolder', (input) =>
+    serialized(async () => {
+      const path = typeof input?.path === 'string' ? input.path.trim() : ''
+      const validation = await validateFolder(path)
+      if ('error' in validation) throw new Error(validation.error)
+      return core.setFolder(path)
+    }),
+  )
+  orca.panels.handle('play', () => serialized(() => core.play()))
+  orca.panels.handle('togglePlay', () => serialized(() => core.togglePlay()))
+  orca.panels.handle('next', () => serialized(() => core.next()))
+  orca.panels.handle('previous', () => serialized(() => core.previous()))
+  orca.panels.handle('shuffle', () => serialized(() => core.shuffle()))
+  orca.panels.handle('reset', () => serialized(() => core.reset()))
+  orca.panels.handle('setDurationMin', (input) =>
+    serialized(() => {
+      const minutes = input?.minutes
+      if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) {
+        throw new Error('Invalid duration.')
+      }
+      return core.setDurationMin(minutes)
+    }),
+  )
+  orca.panels.handle('setPauseAtEnd', (input) =>
+    serialized(() => {
+      const value = input?.value
+      if (typeof value !== 'boolean') throw new Error('Invalid pause-at-end value.')
+      return core.setPauseAtEnd(value)
+    }),
+  )
+  orca.panels.handle('selectTrack', (input) =>
+    serialized(() => {
+      const trackId = input?.trackId
+      if (typeof trackId !== 'string' || trackId.length === 0) throw new Error('unknown track')
+      return core.selectTrack(trackId)
+    }),
+  )
+
+  // Status-bar open question resolved: there is no supported host method for
+  // a worker command to open its own panel (checked examples/plugins/
+  // hello-orca and the authoring/host-api docs: `orca.plugin.open` is a CLI
+  // dev tool only, and `commands.run` offers built-in actions, never a
+  // plugin panel). Per the brief fallback, `openPanel` toggles the right
+  // sidebar via `commands.run` when permitted — that needs the
+  // `workspace:write` capability, which the manifest deliberately does not
+  // request, so the item is display-first until consent grants it. No host
+  // method is invented.
+  orca.commands.register('openPanel', async () => {
+    if (!orca.grantedCapabilities.includes('workspace:write')) {
+      orca.log(
+        'Pomo Music status-bar item is display-first: no panel-open host API exists and workspace:write is not granted.',
+      )
+      return 'Pomo Music countdown shows in the status bar; open the panel from the right sidebar.'
+    }
+    try {
+      await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
+      return 'Toggled the right sidebar.'
+    } catch (err) {
+      orca.log(`openPanel: sidebar toggle failed: ${plainError(err).message}`)
+      return 'Could not toggle the right sidebar.'
+    }
+  })
+
+  // --- 1s ticker: core tick() + status bar, through the same chain --------
+  timer = setInterval(() => {
+    if (tickQueued) return
+    tickQueued = true
+    void enqueue(() => {
+      tickQueued = false
+      core.tick()
+      const snapshot = core.getState()
+      if (snapshot.status === 'idle') return
+      postState(snapshot)
+      updateStatusBar(snapshot)
+    }).catch(() => {
+      tickQueued = false
+    })
+  }, 1000)
+  timer.unref?.()
+
+  activeWorker = {
+    player,
+    clearTimers,
+    settleChain: () => chain,
+  }
+
+  // Init (load settings + scan persisted folder) is the first task on the
+  // chain, so every handler queued after it sees the loaded state.
+  const initDone = enqueue(() => core.init()).catch((err: unknown) => {
+    try {
+      orca.log(`Pomo Music init failed: ${plainError(err).message}`)
+    } catch {
+      // Logging must never break activation.
+    }
+  })
+  return initDone.then(() => undefined)
+}
+
+export async function deactivate(): Promise<void> {
+  const current = activeWorker
+  activeWorker = null
+  if (current === null) return
+  current.clearTimers()
+  try {
+    await current.settleChain()
+  } catch {
+    // The chain tail never rejects; belt and braces for shutdown.
+  }
+  try {
+    await current.player.stop()
+  } catch {
+    // Best effort: the worker is stopping either way.
+  }
+  try {
+    current.player.dispose()
+  } catch {
+    // Best effort: the worker is stopping either way.
+  }
 }

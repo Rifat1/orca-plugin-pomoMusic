@@ -10,6 +10,6 @@
     "esbuild": "^0.25"
   },
   "scripts": {
-    "build": "esbuild src/worker/main.ts --bundle --format=esm --platform=node --target=node20 --external:orca --external:orca/* --outfile=dist/worker.mjs"
+    "build": "esbuild src/worker/main.ts --bundle --format=esm --platform=node --target=node20 --external:orca --external:orca/* --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/worker.mjs"
   }
 }

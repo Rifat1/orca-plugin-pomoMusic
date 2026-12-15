@@ -59,4 +59,10 @@ export class GStreamerPlayer extends PerTrackPlayer {
   protected beforeKill(child: ChildProcess): void {
     writeToStdin(child, 'q')
   }
+
+  protected async onGainChangedWhilePlaying(_gain: number): Promise<void> {
+    // No verified live-gain API for gst-play-1.0 (unverified backend): the
+    // base class still stores the gain and signal-mutes at 0, but level
+    // changes do not respawn (gst-play has no seek we rely on here).
+  }
 }

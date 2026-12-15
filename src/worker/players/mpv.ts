@@ -5,7 +5,7 @@ import type { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PlayerAdapter } from '../player.ts'
-import { makeCanPlay, nextInstanceId } from './shared.ts'
+import { clampGain, makeCanPlay, nextInstanceId, rampGain } from './shared.ts'
 import type { SpawnFn } from './shared.ts'
 
 export interface MpvPlayerOptions {
@@ -49,6 +49,8 @@ export class MpvPlayer implements PlayerAdapter {
   private endedNotified = false
   private disposed = false
   private endedCb: ((err?: Error) => void) | null = null
+  private gain = 1
+  private volumeRamp = 0
 
   constructor(opts: MpvPlayerOptions = {}) {
     this.spawnFn = opts.spawnFn ?? spawn
@@ -84,6 +86,22 @@ export class MpvPlayer implements PlayerAdapter {
   async resume(): Promise<void> {
     if (this.disposed || !this.trackLoaded) return
     await this.send({ command: ['set_property', 'pause', false] })
+  }
+
+  async setVolume(gainRaw: number): Promise<void> {
+    const target = clampGain(gainRaw)
+    const from = this.gain
+    this.gain = target
+    if (this.disposed || !this.child || !this.socket || this.socket.destroyed) return
+    const token = ++this.volumeRamp
+    await rampGain(
+      from,
+      target,
+      async (g) => {
+        await this.send({ command: ['set_property', 'volume', Math.round(g * 100)] })
+      },
+      () => token === this.volumeRamp && !this.disposed,
+    )
   }
 
   async stop(): Promise<void> {
@@ -144,6 +162,7 @@ export class MpvPlayer implements PlayerAdapter {
         '--idle=yes',
         `--input-ipc-server=${this.socketPath}`,
         '--really-quiet',
+        `--volume=${Math.round(clampGain(this.gain) * 100)}`,
       ],
       { stdio: ['ignore', 'ignore', 'pipe'] },
     )

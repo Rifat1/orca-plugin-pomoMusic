@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { PerTrackPlayer } from './shared.ts'
+import { PerTrackPlayer, clampGain } from './shared.ts'
 import type { SpawnFn, SpawnSpec } from './shared.ts'
 
 export interface AfplayPlayerOptions {
@@ -28,7 +28,18 @@ export class AfplayPlayer extends PerTrackPlayer {
   }
 
   protected spawnSpec(path: string): SpawnSpec {
-    return { command: 'afplay', args: [path], stdio: ['ignore', 'ignore', 'pipe'] }
+    // afplay's -v is spawn-time only and it cannot seek, so mid-track level
+    // changes apply from the next track (mute/unmute still act immediately
+    // via the base class signal-stop). See onGainChangedWhilePlaying.
+    return {
+      command: 'afplay',
+      args: ['-v', String(clampGain(this.gain)), path],
+      stdio: ['ignore', 'ignore', 'pipe'],
+    }
+  }
+
+  protected async onGainChangedWhilePlaying(_gain: number): Promise<void> {
+    // No live gain and no seek on afplay: the new level applies at next spawn.
   }
 
   protected doPause(child: ChildProcess): void {

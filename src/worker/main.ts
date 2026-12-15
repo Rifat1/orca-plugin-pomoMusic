@@ -40,6 +40,8 @@ class NoPlayerAdapter implements PlayerAdapter {
     )
   }
 
+  async setVolume(_gain: number): Promise<void> {}
+
   async pause(): Promise<void> {}
 
   async resume(): Promise<void> {}
@@ -286,6 +288,10 @@ export class EndedSerializingPlayer implements PlayerAdapter {
 
   play(path: string): Promise<void> {
     return this.innerPlayer.play(path)
+  }
+
+  setVolume(gain: number): Promise<void> {
+    return this.innerPlayer.setVolume(gain)
   }
 
   pause(): Promise<void> {

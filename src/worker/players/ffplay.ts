@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { PerTrackPlayer, signalChild } from './shared.ts'
+import { PerTrackPlayer, clampGain, signalChild } from './shared.ts'
 import type { SpawnFn, SpawnSpec } from './shared.ts'
 
 export interface FfplayPlayerOptions {
@@ -22,10 +22,15 @@ export class FfplayPlayer extends PerTrackPlayer {
     super({ kind: 'ffplay', unplayable: [], spawnFn: opts.spawnFn ?? spawn, now: opts.now })
   }
 
-  protected spawnSpec(path: string): SpawnSpec {
+  protected spawnSpec(path: string, seekSec: number): SpawnSpec {
+    // Gain is a spawn-time ffplay option (-volume 0..100); live changes
+    // restart at the estimated position via the base class respawn path.
+    const args = ['-nodisp', '-autoexit', '-loglevel', 'quiet']
+    if (seekSec > 0.05) args.push('-ss', seekSec.toFixed(2))
+    args.push('-volume', String(Math.round(clampGain(this.gain) * 100)), path)
     return {
       command: 'ffplay',
-      args: ['-nodisp', '-autoexit', '-loglevel', 'quiet', path],
+      args,
       stdio: ['pipe', 'ignore', 'pipe'],
     }
   }

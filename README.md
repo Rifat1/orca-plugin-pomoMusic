@@ -11,7 +11,7 @@ From the Orca directory: <https://orca.dev/plugins/rifat1/orca-plugin-pomomusic>
 Or install directly from GitHub:
 
 ```bash
-orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.3
+orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.4
 ```
 
 Requires Orca `>=1.4.248`.
@@ -40,7 +40,7 @@ Approve the capabilities Orca lists when prompted (see [Permissions](#permission
 
 The slider under the transport sets this plugin's playback volume only (not system volume): drag it or use the arrow keys, click the speaker icon to mute/unmute. It starts at 70%, is remembered across restarts, and stays put across track changes and pauses. On macOS with only the built-in `afplay` backend, level changes apply from the next track (mute/unmute always act immediately).
 
-Changing the duration or folder *during* a session doesn't disturb the running session — the new value is stored and applies at the next session (or immediately on Reset).
+Picking a different focus length resets the countdown to the new full length right away, keeping the current track playing. Changing the folder *during* a session instead stores the new folder and applies it at the next session (or immediately on Reset), so the running queue is never disturbed.
 
 While a session is active, the status-bar item shows the remaining time. Orca has no host API for a worker command to open its own panel directly, so pressing the item toggles the right sidebar (via the plugin's `workspace:write` capability) — open the Pomo Music panel from the sidebar itself.
 
@@ -66,8 +66,8 @@ Recognized extensions: `.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.ogg`, `.opus`,
 
 ## Platform status
 
-- **macOS: verified** in v1.0.3.
-- **Windows and Linux adapters: unverified in v1.0.3.** They are written against the same player-adapter interface and unit-tested behind fakes, but no real-device testing was available, so treat Windows/Linux playback as best-effort until verified.
+- **macOS: verified** in v1.0.4.
+- **Windows and Linux adapters: unverified in v1.0.4.** They are written against the same player-adapter interface and unit-tested behind fakes, but no real-device testing was available, so treat Windows/Linux playback as best-effort until verified.
 
 ## Permissions
 

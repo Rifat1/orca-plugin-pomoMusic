@@ -39,9 +39,10 @@ export const MAX_CONSECUTIVE_IMMEDIATE_FAILURES = 3
 /**
  * Session/timer state machine. Timer and music start and pause together;
  * expiry is driven by tick() (called by main's ~1s interval, or a fake clock
- * in tests). A live session captures its duration and folder at build time:
- * mid-session setFolder/setDurationMin only update stored settings and apply
- * at the next session build or on reset().
+ * in tests). A live session captures its folder at build time: mid-session
+ * setFolder only updates stored settings and applies at the next session
+ * build or on reset(). setDurationMin instead resets the clock to the new
+ * full length immediately, keeping the current track playing.
  *
  * Queue candidates are filtered by player.canPlay() whenever a queue is
  * built/appended (the library snapshot stays the full scanned library), so
@@ -200,13 +201,32 @@ export class WorkerCore {
     return this.getState()
   }
 
+  /**
+   * Picking a new focus length resets the clock to the full new length
+   * immediately, keeping the current track/queue playing untouched:
+   * playing re-anchors endsAt, paused replaces the frozen remaining,
+   * finished returns to idle (toggle-on) or resumes counting (toggle-off,
+   * where the music never stopped). Folder changes remain deferred.
+   */
   async setDurationMin(m: number): Promise<StateSnapshot> {
     this.settings = { ...this.settings, durationMin: m }
     await this.deps.saveSettings({ ...this.settings })
-    if (this.status === 'idle') {
-      this.sessionDurationMin = m
+    this.sessionDurationMin = m
+    if (this.status === 'playing') {
+      this.endsAtEpochMs = this.deps.now() + m * 60_000
+    } else if (this.status === 'paused') {
+      this.remainingMs = m * 60_000
+    } else if (this.status === 'finished') {
+      if (this.musicPlaying) {
+        this.status = 'playing'
+        this.endsAtEpochMs = this.deps.now() + m * 60_000
+        this.remainingMs = null
+      } else {
+        this.status = 'idle'
+        this.endsAtEpochMs = null
+        this.remainingMs = null
+      }
     }
-    // Mid-session: stored only; sessionDurationMin and endsAt are untouched.
     this.emit()
     return this.getState()
   }

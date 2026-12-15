@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "pomo-music",
   "name": "Pomo Music",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Focus timer with local-music playback: music pauses when the session ends.",
   "license": "MIT",
   "author": { "name": "Abdur Rahman Abul Hossain" },

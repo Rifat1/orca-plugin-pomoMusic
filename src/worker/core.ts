@@ -17,6 +17,18 @@ const DEFAULT_SETTINGS: StoredSettings = {
   folderPath: '',
   durationMin: 10,
   pauseMusicAtEnd: true,
+  volume: 70,
+  muted: false,
+}
+
+function clampVolumeLevel(value: unknown): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return 0
+  return Math.min(100, Math.max(0, Math.round(n)))
+}
+
+function sanitizeVolume(value: unknown): number {
+  return Number.isFinite(Number(value)) ? clampVolumeLevel(value) : 70
 }
 
 /** An error-ended (or play-rejected) track that started within this window counts as an immediate failure. */
@@ -71,6 +83,9 @@ export class WorkerCore {
   private consecutiveImmediateFailures = 0
   // Segment start of the current track: last successful play() or resume().
   private currentTrackSegmentStartMs: number | null = null
+  // Last slider level above zero, so unmuting after dragging to 0 (or a
+  // restart with volume 0) restores the previous level, not the 70% default.
+  private lastNonZeroVolume = 70
 
   constructor(private deps: CoreDeps) {
     // The ended error argument distinguishes a natural track end (advance,
@@ -82,9 +97,30 @@ export class WorkerCore {
     this.deps.player.onEnded((err) => this.handleEnded(err))
   }
 
+  /** Effective playback gain 0..1 (capped at 1.0): silent while muted. */
+  private effectiveGain(): number {
+    if (this.settings.muted) return 0
+    return Math.min(1, Math.max(0, this.settings.volume / 100))
+  }
+
+  private async applyGain(): Promise<void> {
+    try {
+      // Optional-chained: some test doubles/backends may not implement it yet.
+      await this.deps.player.setVolume?.(this.effectiveGain())
+    } catch {
+      // Volume is best-effort; a backend failure must not break the session.
+    }
+  }
+
   async init(): Promise<StateSnapshot> {
     const loaded = await this.deps.loadSettings()
-    this.settings = { ...loaded }
+    this.settings = {
+      ...loaded,
+      volume: sanitizeVolume(loaded.volume),
+      muted: typeof loaded.muted === 'boolean' ? loaded.muted : false,
+    }
+    this.lastNonZeroVolume = this.settings.volume > 0 ? this.settings.volume : 70
+    await this.applyGain()
     this.status = 'idle'
     this.queue = []
     this.currentIndex = -1
@@ -179,6 +215,38 @@ export class WorkerCore {
     this.settings = { ...this.settings, pauseMusicAtEnd: v }
     await this.deps.saveSettings({ ...this.settings })
     // Applies live: it is read at timer expiry.
+    this.emit()
+    return this.getState()
+  }
+
+  /** Slider level 0–100 (clamped). Level > 0 unmutes; level 0 is silent but remembers the last non-zero level. */
+  async setVolume(level: number): Promise<StateSnapshot> {
+    const v = clampVolumeLevel(level)
+    this.settings = { ...this.settings, volume: v }
+    if (v > 0) {
+      this.settings.muted = false
+      this.lastNonZeroVolume = v
+    } else {
+      this.settings.muted = true
+    }
+    await this.deps.saveSettings({ ...this.settings })
+    await this.applyGain()
+    this.emit()
+    return this.getState()
+  }
+
+  /** Speaker toggle: muting keeps the level; unmuting restores the last non-zero level. */
+  async toggleMute(): Promise<StateSnapshot> {
+    if (this.effectiveGain() > 0) {
+      this.settings = { ...this.settings, muted: true }
+    } else {
+      this.settings = { ...this.settings, muted: false }
+      if (this.settings.volume === 0) {
+        this.settings.volume = this.lastNonZeroVolume
+      }
+    }
+    await this.deps.saveSettings({ ...this.settings })
+    await this.applyGain()
     this.emit()
     return this.getState()
   }
@@ -483,6 +551,9 @@ export class WorkerCore {
       this.currentTrackSegmentStartMs = this.deps.now()
       this.trackStartedInPlayer = true
       this.musicPlaying = true
+      // Reapply the current gain on every track start: volume survives track
+      // changes (backends that bake gain into spawn args read it back here).
+      await this.applyGain()
       this.emit()
       return true
     }

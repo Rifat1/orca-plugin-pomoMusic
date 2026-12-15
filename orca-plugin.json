@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "pomo-music",
+  "name": "Pomo Music",
+  "version": "1.0.0",
+  "description": "Focus timer with local-music playback: music pauses when the session ends.",
+  "license": "MIT",
+  "author": { "name": "Abdur Rahman Abul Hossain" },
+  "repository": "https://github.com/Rifat1/orca-plugin-pomoMusic",
+  "icon": "assets/icon.png",
+  "engines": { "orca": ">=1.4.248" },
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "panels": [{ "id": "pomo-music", "title": "Pomo Music", "icon": "play", "entry": "panel/index.html", "ui": "html" }],
+    "commands": [{ "id": "openPanel", "title": "Open Pomo Music", "when": "global" }],
+    "statusBarItems": [{ "id": "countdown", "text": "", "icon": "play", "tooltip": "Pomo Music", "command": "openPanel" }]
+  },
+  "capabilities": [{ "kind": "storage:own" }, { "kind": "notifications:show" }, { "kind": "workspace:write" }]
+}

@@ -1,7 +1,15 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import type { PlayerAdapter } from '../player.ts'
-import { EstimatedClock, guardStdin, makeCanPlay, nextInstanceId, writeToStdin } from './shared.ts'
+import {
+  EstimatedClock,
+  clampGain,
+  guardStdin,
+  makeCanPlay,
+  nextInstanceId,
+  rampGain,
+  writeToStdin,
+} from './shared.ts'
 import type { SpawnFn } from './shared.ts'
 
 export interface WindowsMediaPlayerOptions {
@@ -19,7 +27,7 @@ const UNPLAYABLE = ['.ogg', '.opus']
  * Persistent PowerShell host (-STA, required by WPF MediaPlayer) driven by
  * line commands on stdin ('|'-separated; '|' is invalid in Windows file
  * names, so paths survive verbatim): play|<path>, pause, resume, stop,
- * position, quit. The host replies with 'ended', 'position|<sec>' and
+ * volume|<percent>, position, quit. The host replies with 'ended', 'position|<sec>' and
  * 'error|<message>' lines on stdout. The host script is passed inline via
  * `-Command <script>` (spawn argv form, no shell quoting) so stdin stays
  * free for the protocol — `-Command -` would consume stdin as script source.
@@ -41,6 +49,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     elseif ($cmd -eq 'pause') { $player.Pause() }
     elseif ($cmd -eq 'resume') { $player.Play() }
     elseif ($cmd -eq 'stop') { $player.Stop() }
+    elseif ($cmd -eq 'volume') { $player.Volume = [double]$parts[1] }
     elseif ($cmd -eq 'position') {
       $pos = 0
       if ($player.NaturalDuration.HasTimeSpan) { $pos = $player.Position.TotalSeconds }
@@ -68,6 +77,8 @@ export class WindowsMediaPlayer implements PlayerAdapter {
   private intentionalEnd = false
   private disposed = false
   private endedCb: ((err?: Error) => void) | null = null
+  private gain = 1
+  private volumeRamp = 0
 
   constructor(opts: WindowsMediaPlayerOptions = {}) {
     this.spawnFn = opts.spawnFn ?? spawn
@@ -91,6 +102,23 @@ export class WindowsMediaPlayer implements PlayerAdapter {
     this.paused = false
     this.clock.reset()
     this.writeLine(`play|${path}`)
+    this.writeLine(`volume|${Math.round(clampGain(this.gain) * 100)}`)
+  }
+
+  async setVolume(gainRaw: number): Promise<void> {
+    const target = clampGain(gainRaw)
+    const from = this.gain
+    this.gain = target
+    if (this.disposed || !this.child) return
+    const token = ++this.volumeRamp
+    await rampGain(
+      from,
+      target,
+      async (g) => {
+        this.writeLine(`volume|${Math.round(g * 100)}`)
+      },
+      () => token === this.volumeRamp && !this.disposed,
+    )
   }
 
   async pause(): Promise<void> {

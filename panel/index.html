@@ -73,6 +73,15 @@
         <button class="icon-btn skip" id="nextBtn" type="button" aria-label="Next track"><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><path d="M2 3.4v7.2L8.5 7 2 3.4Z" /><rect x="9.5" y="3" width="1.5" height="8" rx=".7" /></svg></button>
         <button class="icon-btn skip" id="tracklistBtn" type="button" aria-label="Open tracklist"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 4h11M2.5 8h7M2.5 12h7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /><circle cx="12" cy="9" r="1.6" stroke="currentColor" stroke-width="1.2" /><path d="M13.6 9V5.5l1.4-.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
       </div>
+
+      <div class="volume">
+        <button class="vol-btn" id="volumeBtn" type="button" aria-label="Mute">
+          <svg id="volIconOn" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6v4H5l4 3.5v-11L5 6H2.5Z" fill="currentColor" /><path d="M11 5.5a3.6 3.6 0 0 1 0 5M12.7 3.8a6 6 0 0 1 0 8.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+          <svg id="volIconOff" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" hidden><path d="M2.5 6v4H5l4 3.5v-11L5 6H2.5Z" fill="currentColor" /><path d="M11 6l4 4M15 6l-4 4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+        </button>
+        <input class="vol-range" id="volRange" type="range" min="0" max="100" step="1" value="70" aria-label="Volume" aria-valuetext="70 percent" />
+        <span class="vol-pct" id="volPct">70%</span>
+      </div>
     </div>
   </section>
 

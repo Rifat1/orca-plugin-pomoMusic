@@ -11,6 +11,7 @@ class FakePlayer implements PlayerAdapter {
   resumeCalls = 0
   stopCalls = 0
   position = 0
+  gainCalls: number[] = []
   rejectNextPlays = 0
   canPlayImpl: ((path: string) => boolean) | null = null
   private endedCb: ((err?: Error) => void) | null = null
@@ -37,6 +38,9 @@ class FakePlayer implements PlayerAdapter {
   }
   async stop(): Promise<void> {
     this.stopCalls += 1
+  }
+  async setVolume(gain: number): Promise<void> {
+    this.gainCalls.push(gain)
   }
   positionSec(): number {
     return this.position
@@ -84,6 +88,8 @@ function makeHarness(
     folderPath: '/music',
     durationMin: 10,
     pauseMusicAtEnd: true,
+    volume: 70,
+    muted: false,
     ...opts.settings,
   }
   const libraries = opts.libraries ?? {
@@ -760,4 +766,110 @@ test('consecutive play rejections trip the breaker instead of spawning through a
   assert.equal(h.player.playCalls.length, MAX_CONSECUTIVE_IMMEDIATE_FAILURES)
   assert.equal(h.player.stopCalls, 1)
   assert.equal(h.notifications.length, 0)
+})
+
+// --- volume -------------------------------------------------------------------
+
+function lastGain(h: Harness): number {
+  return h.player.gainCalls[h.player.gainCalls.length - 1]
+}
+
+test('volume defaults to 70 unmuted and applies gain 0.7 at init', async () => {
+  const h = makeHarness()
+  const state = await h.core.init()
+  assert.equal(state.settings.volume, 70)
+  assert.equal(state.settings.muted, false)
+  assert.equal(lastGain(h), 0.7)
+})
+
+test('setVolume persists and applies; toggleMute restores the previous level', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  const s1 = await h.core.setVolume(40)
+  assert.equal(s1.settings.volume, 40)
+  assert.equal(s1.settings.muted, false)
+  assert.equal(lastGain(h), 0.4)
+  assert.equal(h.saves[h.saves.length - 1].volume, 40)
+
+  const s2 = await h.core.toggleMute()
+  assert.equal(s2.settings.muted, true)
+  assert.equal(s2.settings.volume, 40)
+  assert.equal(lastGain(h), 0)
+
+  const s3 = await h.core.toggleMute()
+  assert.equal(s3.settings.muted, false)
+  assert.equal(s3.settings.volume, 40)
+  assert.equal(lastGain(h), 0.4)
+})
+
+test('setVolume(0) then toggleMute restores the last non-zero level, not the default', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.setVolume(40)
+  const s1 = await h.core.setVolume(0)
+  assert.equal(s1.settings.volume, 0)
+  assert.equal(lastGain(h), 0)
+  const s2 = await h.core.toggleMute()
+  assert.equal(s2.settings.volume, 40)
+  assert.equal(lastGain(h), 0.4)
+})
+
+test('track change reapplies the current gain', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.play()
+  await h.core.setVolume(40)
+  const playsBefore = h.player.playCalls.length
+  h.player.emitEnded()
+  await flush()
+  assert.equal(h.player.playCalls.length, playsBefore + 1)
+  assert.equal(lastGain(h), 0.4)
+})
+
+test('gain is kept across pause/resume', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.play()
+  await h.core.setVolume(40)
+  h.player.gainCalls.length = 0
+  await h.core.togglePlay()
+  await h.core.togglePlay()
+  // Resume must not reset gain to the 70% default (no calls, or only 0.4).
+  assert.equal(h.player.gainCalls.every((g) => g === 0.4), true)
+})
+
+test('persisted volume and muted survive init; unmute restores stored level', async () => {
+  const h = makeHarness({ settings: { volume: 33, muted: true } })
+  const s1 = await h.core.init()
+  assert.equal(s1.settings.volume, 33)
+  assert.equal(s1.settings.muted, true)
+  assert.equal(lastGain(h), 0)
+  const s2 = await h.core.toggleMute()
+  assert.equal(s2.settings.volume, 33)
+  assert.equal(lastGain(h), 0.33)
+})
+
+test('volume survives timer-end pause and fresh play after finish', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.play()
+  await h.core.setVolume(40)
+  h.advance(600_000)
+  h.core.tick()
+  assert.equal(h.core.getState().status, 'finished')
+  assert.equal(h.player.pauseCalls, 1)
+  const again = await h.core.togglePlay()
+  assert.equal(again.status, 'playing')
+  assert.equal(lastGain(h), 0.4)
+})
+
+test('setVolume clamps out-of-range levels and caps gain at 1.0', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  const s1 = await h.core.setVolume(150)
+  assert.equal(s1.settings.volume, 100)
+  assert.equal(lastGain(h), 1)
+  const s2 = await h.core.setVolume(-5)
+  assert.equal(s2.settings.volume, 0)
+  assert.equal(lastGain(h), 0)
 })

@@ -12,6 +12,8 @@ export interface PlayerAdapter {
   unplayableExtensions(): string[]
   canPlay(path: string): boolean
   play(path: string): Promise<void>
+  /** Set playback gain 0..1 (never above 1.0). Implementations ramp where the backend allows. */
+  setVolume(gain: number): Promise<void>
   pause(): Promise<void>
   resume(): Promise<void>
   stop(): Promise<void>

@@ -15,6 +15,9 @@ export interface StoredSettings {
   folderPath: string
   durationMin: number
   pauseMusicAtEnd: boolean
+  /** Last slider level 0–100 (kept while muted so unmute restores it). */
+  volume: number
+  muted: boolean
 }
 
 export interface PlayerInfo {
@@ -50,6 +53,8 @@ declare module 'orca' {
     setDurationMin: { input: { minutes: number }; output: StateSnapshot }
     setPauseAtEnd: { input: { value: boolean }; output: StateSnapshot }
     selectTrack: { input: { trackId: string }; output: StateSnapshot }
+    setVolume: { input: { level: number }; output: StateSnapshot }
+    toggleMute: { input: Record<string, never>; output: StateSnapshot }
   }
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginPanelEvents {

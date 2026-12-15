@@ -35,6 +35,45 @@ export function guardStdin(child: ChildProcess): void {
   child.stdin?.on('error', () => {})
 }
 
+/** Best-effort signal delivery: a dead child must never throw into pause/resume/kill paths. */
+export function signalChild(child: ChildProcess | null | undefined, sig: string): void {
+  if (!child) return
+  try {
+    child.kill(sig)
+  } catch {
+    // Process already gone; its exit handler reports the end.
+  }
+}
+
+/** Clamp a gain value to [0, 1]. Non-finite input is treated as silence. */
+export function clampGain(gain: number): number {
+  const n = Number(gain)
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Ramp gain from `from` to `to` in small steps so rapid slider drags do not
+ * click or crackle. `isCurrent()` is the cancellation check (a newer
+ * setVolume supersedes this ramp); `apply` performs one backend step.
+ */
+export async function rampGain(
+  from: number,
+  to: number,
+  apply: (gain: number) => Promise<void> | void,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const steps = 4
+  for (let i = 1; i <= steps; i += 1) {
+    if (!isCurrent()) return
+    await apply(from + ((to - from) * i) / steps)
+    if (i < steps) await sleep(20)
+  }
+}
+
 /** Best-effort stdin write: synchronous failures are swallowed (async ones hit guardStdin). */
 export function writeToStdin(child: ChildProcess | null | undefined, text: string): void {
   if (!child) return
@@ -132,6 +171,13 @@ export abstract class PerTrackPlayer {
   private intentionalEnd = false
   private disposed = false
   private endedCb: ((err?: Error) => void) | null = null
+  /** Current target gain (0..1) and the gain baked into the running spawn. */
+  protected gain = 1
+  private spawnGain = 1
+  private currentPath: string | null = null
+  /** True while gain 0 signal-stops the process (mute), independent of pause. */
+  private mutedStop = false
+  private respawnTimer: ReturnType<typeof setTimeout> | null = null
 
   protected constructor(config: PerTrackConfig) {
     this.kind = config.kind
@@ -142,8 +188,8 @@ export abstract class PerTrackPlayer {
     this.canPlayFn = makeCanPlay(config.unplayable)
   }
 
-  /** How to spawn the per-track process for `path`. */
-  protected abstract spawnSpec(path: string): SpawnSpec
+  /** How to spawn the per-track process for `path`, optionally seeked to `seekSec`. */
+  protected abstract spawnSpec(path: string, seekSec: number): SpawnSpec
 
   /** Pause action for the current child (stdin key or signal). Default: none. */
   protected doPause(_child: ChildProcess): void {}
@@ -169,11 +215,21 @@ export abstract class PerTrackPlayer {
 
   async play(path: string): Promise<void> {
     if (this.disposed) throw new Error(`${this.kind} player disposed`)
+    this.currentPath = path
+    await this.spawnTrack(path, 0)
+  }
+
+  /** (Re)spawn the process for `path` at `seekSec`, suppressing the old child's end. */
+  protected async spawnTrack(path: string, seekSec: number): Promise<void> {
+    this.intentionalEnd = true
     this.killCurrent()
     this.intentionalEnd = false
-    const spec = this.spawnSpec(path)
+    this.mutedStop = false
+    this.clearRespawnTimer()
+    const spec = this.spawnSpec(path, seekSec)
     const child = this.spawnFn(spec.command, spec.args, { stdio: spec.stdio })
     this.child = child
+    this.spawnGain = this.gain
     guardStdin(child)
     child.stderr?.on('data', () => {})
     if (spec.drainStdout) child.stdout?.on('data', () => {})
@@ -193,6 +249,67 @@ export abstract class PerTrackPlayer {
     this.trackLoaded = true
     this.paused = false
     this.clock.reset()
+    if (seekSec > 0) this.clock.rebase(seekSec)
+  }
+
+  /** Restart the current track at `seekSec` (e.g. to apply a new spawn-time gain), preserving pause state. */
+  protected async respawnAt(seekSec: number): Promise<void> {
+    if (this.disposed || !this.trackLoaded || !this.currentPath || !this.child) return
+    const wasPaused = this.paused
+    await this.spawnTrack(this.currentPath, seekSec)
+    if (wasPaused && this.child) {
+      this.doPause(this.child)
+      this.paused = true
+      this.clock.pause()
+    }
+  }
+
+  private clearRespawnTimer(): void {
+    if (this.respawnTimer) {
+      clearTimeout(this.respawnTimer)
+      this.respawnTimer = null
+    }
+  }
+
+  /** Coalesce rapid gain changes into one trailing respawn. */
+  protected scheduleRespawn(): void {
+    this.clearRespawnTimer()
+    this.respawnTimer = setTimeout(() => {
+      this.respawnTimer = null
+      void this.respawnAt(this.clock.positionSec())
+    }, 90)
+  }
+
+  /** Live gain change while a track is sounding. Default: respawn at position (spawn-time gain backends). */
+  protected async onGainChangedWhilePlaying(_gain: number): Promise<void> {
+    this.scheduleRespawn()
+  }
+
+  /**
+   * Set playback gain 0..1. Gain 0 signal-stops the process (mute) regardless
+   * of pause state; a positive gain releases the mute-stop. Level changes
+   * whose gain differs from the spawn gain go through
+   * `onGainChangedWhilePlaying`. Before any track, the gain is simply stored
+   * for the next spawn.
+   */
+  async setVolume(gainRaw: number): Promise<void> {
+    const gain = clampGain(gainRaw)
+    this.gain = gain
+    if (this.disposed || !this.trackLoaded || !this.child) return
+    if (gain === 0) {
+      if (!this.mutedStop) {
+        this.mutedStop = true
+        if (!this.paused) this.doPause(this.child)
+      }
+      return
+    }
+    if (this.mutedStop) {
+      this.mutedStop = false
+      if (!this.paused) this.doResume(this.child)
+    }
+    if (Math.abs(gain - this.spawnGain) >= 0.001) {
+      await this.onGainChangedWhilePlaying(gain)
+    }
   }
 
   async pause(): Promise<void> {
@@ -212,6 +329,8 @@ export abstract class PerTrackPlayer {
   async stop(): Promise<void> {
     this.intentionalEnd = true
     this.trackLoaded = false
+    this.mutedStop = false
+    this.clearRespawnTimer()
     this.clock.stop()
     if (this.child) this.beforeKill(this.child)
     this.killCurrent()
@@ -231,6 +350,8 @@ export abstract class PerTrackPlayer {
     this.disposed = true
     this.intentionalEnd = true
     this.trackLoaded = false
+    this.mutedStop = false
+    this.clearRespawnTimer()
     if (this.child) this.beforeKill(this.child)
     this.killCurrent()
     this.paused = false
@@ -240,7 +361,8 @@ export abstract class PerTrackPlayer {
   private killCurrent(): void {
     if (!this.child) return
     try {
-      this.killChild(this.child, this.paused)
+      // A mute-stopped process is frozen like a paused one: SIGTERM would stay pending.
+      this.killChild(this.child, this.paused || this.mutedStop)
     } catch {
       // Already gone.
     }

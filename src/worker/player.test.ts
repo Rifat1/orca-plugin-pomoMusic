@@ -26,6 +26,7 @@ interface FakeChild extends EventEmitter {
   stdout: PassThrough
   stderr: PassThrough
   killed: boolean
+  signals: string[]
   kill: (signal?: string) => boolean
 }
 
@@ -42,9 +43,13 @@ function fakeChild(): FakeChild {
   child.stdout = new PassThrough()
   child.stderr = new PassThrough()
   child.killed = false
-  child.kill = () => {
+  child.signals = []
+  child.kill = (signal?: string) => {
+    const sig = signal ?? 'SIGTERM'
+    child.signals.push(sig)
     child.killed = true
-    child.emit('exit', 0, null)
+    // Stop/continue signals freeze/resume a real process; they do not exit it.
+    if (sig !== 'SIGSTOP' && sig !== 'SIGCONT') child.emit('exit', 0, null)
     return true
   }
   return child
@@ -253,9 +258,9 @@ test('mpv adapter sends loadfile/pause over IPC, tracks time-pos, ends on EOF + 
   }
 })
 
-// --- ffplay stdin toggle + estimated position ---------------------------------
+// --- ffplay signal pause + estimated position ---------------------------------
 
-test('ffplay adapter toggles pause via stdin space and estimates position from play time', async () => {
+test('ffplay adapter pauses via SIGSTOP/SIGCONT (stdin keys are unreachable) and estimates position', async () => {
   const child = fakeChild()
   const spawnCalls: Array<{ cmd: string; args: string[] }> = []
   const fakeSpawn = ((cmd: string, args: string[]) => {
@@ -274,6 +279,8 @@ test('ffplay adapter toggles pause via stdin space and estimates position from p
       '-autoexit',
       '-loglevel',
       'quiet',
+      '-volume',
+      '100',
       '/music/song.mp3',
     ])
 
@@ -281,12 +288,13 @@ test('ffplay adapter toggles pause via stdin space and estimates position from p
     assert.equal(player.positionSec(), 5)
 
     await player.pause()
-    assert.equal(child.stdin.written.join(''), ' ')
+    assert.deepEqual(child.signals, ['SIGSTOP'])
+    assert.equal(child.stdin.written.join(''), '')
     nowMs += 10_000
     assert.equal(player.positionSec(), 5)
 
     await player.resume()
-    assert.equal(child.stdin.written.join(''), '  ')
+    assert.deepEqual(child.signals, ['SIGSTOP', 'SIGCONT'])
     nowMs += 3_000
     assert.equal(player.positionSec(), 8)
 
@@ -325,6 +333,185 @@ test('stdin error guard: async stdin errors after spawn do not throw (ffplay/gst
   winChild.stdin.emit('error', new Error('EPIPE'))
   await windows.pause()
   windows.dispose()
+})
+
+// --- volume (gain) ------------------------------------------------------------
+
+test('ffplay applies gain at spawn and restarts at position on live volume change (debounced)', async () => {
+  const children: FakeChild[] = []
+  const calls: Array<{ cmd: string; args: string[] }> = []
+  const fakeSpawn = ((cmd: string, args: string[]) => {
+    const child = fakeChild()
+    children.push(child)
+    calls.push({ cmd, args })
+    return child
+  }) as unknown as typeof spawn
+  let nowMs = 1_000_000
+  const player = new FfplayPlayer({ spawnFn: fakeSpawn, now: () => nowMs })
+  try {
+    await player.setVolume(0.4)
+    await player.play('/music/song.mp3')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].args[calls[0].args.indexOf('-volume') + 1], '40')
+
+    nowMs += 5_000
+    await player.setVolume(0.2)
+    await player.setVolume(0.6)
+    await new Promise((r) => setTimeout(r, 300))
+    // Rapid dragging coalesces into one restart at the estimated position.
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].args[calls[1].args.indexOf('-volume') + 1], '60')
+    const ss = Number(calls[1].args[calls[1].args.indexOf('-ss') + 1])
+    assert.equal(Math.abs(ss - 5) < 0.01, true)
+
+    // Mute (gain 0) stops the process; restoring the level resumes it without
+    // another restart when the level equals the spawn level.
+    await player.setVolume(0)
+    assert.equal(children[1].signals.includes('SIGSTOP'), true)
+    await player.setVolume(0.6)
+    assert.equal(children[1].signals.includes('SIGCONT'), true)
+    await new Promise((r) => setTimeout(r, 250))
+    assert.equal(calls.length, 2)
+  } finally {
+    player.dispose()
+  }
+})
+
+test('afplay spawns with -v gain; mute signal-stops, unmute resumes, level changes wait for next track', async () => {
+  const children: FakeChild[] = []
+  const calls: Array<{ cmd: string; args: string[] }> = []
+  const fakeSpawn = ((cmd: string, args: string[]) => {
+    const child = fakeChild()
+    children.push(child)
+    calls.push({ cmd, args })
+    return child
+  }) as unknown as typeof spawn
+  const player = detectPlayer(probeFor(['afplay']), 'darwin', fakeSpawn)
+  assert.notEqual(player, null)
+  if (!player) return
+  try {
+    await player.setVolume(0.4)
+    await player.play('/music/song.mp3')
+    assert.deepEqual(calls[0].args, ['-v', '0.4', '/music/song.mp3'])
+
+    await player.setVolume(0)
+    assert.deepEqual(children[0].signals, ['SIGSTOP'])
+    await player.setVolume(0.4)
+    assert.deepEqual(children[0].signals, ['SIGSTOP', 'SIGCONT'])
+    assert.equal(children.length, 1)
+
+    await player.setVolume(0.9)
+    await new Promise((r) => setTimeout(r, 250))
+    assert.equal(children.length, 1)
+  } finally {
+    player.dispose()
+  }
+})
+
+test('mpv setVolume ramps the volume property and caps at 100', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pomo-mpv-vol-'))
+  const sockPath = join(dir, 'mpv.sock')
+  const received: Array<Record<string, unknown>> = []
+  const server = createServer((socket) => {
+    let buf = ''
+    socket.on('data', (chunk) => {
+      buf += chunk.toString()
+      let idx: number
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx)
+        buf = buf.slice(idx + 1)
+        if (line.trim()) {
+          try {
+            received.push(JSON.parse(line) as Record<string, unknown>)
+          } catch {
+            // ignore partial/garbage lines in the double
+          }
+        }
+      }
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(sockPath, resolve))
+  const child = fakeChild()
+  const spawnCalls: Array<{ cmd: string; args: string[] }> = []
+  const fakeSpawn = ((cmd: string, args: string[]) => {
+    spawnCalls.push({ cmd, args })
+    return child
+  }) as unknown as typeof spawn
+  const player = new MpvPlayer({ spawnFn: fakeSpawn, socketPath: sockPath })
+  const volumeValues = () =>
+    received
+      .filter(
+        (m) =>
+          Array.isArray(m.command) &&
+          (m.command as unknown[])[0] === 'set_property' &&
+          (m.command as unknown[])[1] === 'volume',
+      )
+      .map((m) => Number((m.command as unknown[])[2]))
+  try {
+    await player.setVolume(0.4)
+    await player.play('/music/song.mp3')
+    assert.equal(
+      spawnCalls[0].args.some((a) => a === '--volume=40'),
+      true,
+    )
+    await player.setVolume(0.4)
+    await new Promise((r) => setTimeout(r, 300))
+    const vals = volumeValues()
+    assert.equal(vals.length >= 1, true)
+    assert.equal(vals.every((v) => v <= 100), true)
+    assert.equal(vals[vals.length - 1], 40)
+
+    await player.setVolume(1.5)
+    await new Promise((r) => setTimeout(r, 300))
+    const vals2 = volumeValues()
+    assert.equal(vals2[vals2.length - 1], 100)
+  } finally {
+    player.dispose()
+    server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('windows setVolume writes volume lines capped at 100; gst mute uses signals without respawn', async () => {
+  const winChild = fakeChild()
+  const windows = new WindowsMediaPlayer({
+    spawnFn: (() => winChild) as unknown as typeof spawn,
+  })
+  try {
+    await windows.play('C:\\music\\song.mp3')
+    await windows.setVolume(0.4)
+    await new Promise((r) => setTimeout(r, 300))
+    const lines = winChild.stdin.written.join('').split('\n').filter(Boolean)
+    const volLines = lines.filter((l) => l.startsWith('volume|'))
+    assert.equal(volLines.length >= 1, true)
+    assert.equal(volLines[volLines.length - 1], 'volume|40')
+    await windows.setVolume(2)
+    await new Promise((r) => setTimeout(r, 300))
+    const lines2 = winChild.stdin.written.join('').split('\n').filter(Boolean)
+    const vol2 = lines2.filter((l) => l.startsWith('volume|'))
+    assert.equal(vol2[vol2.length - 1], 'volume|100')
+  } finally {
+    windows.dispose()
+  }
+
+  const gstChild = fakeChild()
+  let gstSpawns = 0
+  const gst = new GStreamerPlayer({
+    spawnFn: (() => {
+      gstSpawns += 1
+      return gstChild
+    }) as unknown as typeof spawn,
+  })
+  try {
+    await gst.play('/music/song.mp3')
+    await gst.setVolume(0)
+    assert.deepEqual(gstChild.signals, ['SIGSTOP'])
+    await gst.setVolume(0.5)
+    assert.deepEqual(gstChild.signals, ['SIGSTOP', 'SIGCONT'])
+    assert.equal(gstSpawns, 1)
+  } finally {
+    gst.dispose()
+  }
 })
 
 test('dispose is safe before anything was played', () => {

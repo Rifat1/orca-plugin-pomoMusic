@@ -40,6 +40,8 @@ class NoPlayerAdapter implements PlayerAdapter {
     )
   }
 
+  async setVolume(_gain: number): Promise<void> {}
+
   async pause(): Promise<void> {}
 
   async resume(): Promise<void> {}
@@ -178,10 +180,12 @@ export function pathProbe(command: string): boolean {
 
 async function loadSettings(orca: OrcaWorkerApi): Promise<StoredSettings> {
   try {
-    const [folderPath, durationMin, pauseMusicAtEnd] = await Promise.all([
+    const [folderPath, durationMin, pauseMusicAtEnd, volume, muted] = await Promise.all([
       orca.storage.get('folderPath'),
       orca.storage.get('durationMin'),
       orca.storage.get('pauseMusicAtEnd'),
+      orca.storage.get('volume'),
+      orca.storage.get('muted'),
     ])
     return {
       folderPath: typeof folderPath === 'string' ? folderPath : '',
@@ -190,6 +194,11 @@ async function loadSettings(orca: OrcaWorkerApi): Promise<StoredSettings> {
           ? durationMin
           : DEFAULT_DURATION_MIN,
       pauseMusicAtEnd: typeof pauseMusicAtEnd === 'boolean' ? pauseMusicAtEnd : true,
+      volume:
+        typeof volume === 'number' && Number.isFinite(volume)
+          ? Math.min(100, Math.max(0, Math.round(volume)))
+          : 70,
+      muted: typeof muted === 'boolean' ? muted : false,
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -200,6 +209,8 @@ async function saveSettings(orca: OrcaWorkerApi, settings: StoredSettings): Prom
   await orca.storage.set('folderPath', settings.folderPath)
   await orca.storage.set('durationMin', settings.durationMin)
   await orca.storage.set('pauseMusicAtEnd', settings.pauseMusicAtEnd)
+  await orca.storage.set('volume', settings.volume)
+  await orca.storage.set('muted', settings.muted)
 }
 
 function formatCountdown(totalSec: number): string {
@@ -277,6 +288,10 @@ export class EndedSerializingPlayer implements PlayerAdapter {
 
   play(path: string): Promise<void> {
     return this.innerPlayer.play(path)
+  }
+
+  setVolume(gain: number): Promise<void> {
+    return this.innerPlayer.setVolume(gain)
   }
 
   pause(): Promise<void> {
@@ -504,6 +519,16 @@ export default function activate(orca: OrcaWorkerApi): Promise<void> {
       return core.setPauseAtEnd(value)
     }),
   )
+  orca.panels.handle('setVolume', (input) =>
+    serialized(() => {
+      const level = input?.level
+      if (typeof level !== 'number' || !Number.isFinite(level)) {
+        throw new Error('Invalid volume level.')
+      }
+      return core.setVolume(level)
+    }),
+  )
+  orca.panels.handle('toggleMute', () => serialized(() => core.toggleMute()))
   orca.panels.handle('selectTrack', (input) =>
     serialized(() => {
       const trackId = input?.trackId

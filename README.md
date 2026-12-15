@@ -2,6 +2,8 @@
 
 Pomo Music is an Orca plugin that combines a Pomodoro-style focus timer with playback of your own local music files. Start a session and the timer and music start together; when the session ends, the music pauses automatically (unless you turn that off). It works fully offline against a folder of music on your own machine — no streaming, accounts, or bundled media player.
 
+![Pomo Music — focus session panel, now playing, and tracklist](assets/demo.png)
+
 ## Install
 
 From the Orca directory: <https://orca.dev/plugins/rifat1/orca-plugin-pomomusic>
@@ -9,7 +11,7 @@ From the Orca directory: <https://orca.dev/plugins/rifat1/orca-plugin-pomomusic>
 Or install directly from GitHub:
 
 ```bash
-orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.0
+orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.2
 ```
 
 Requires Orca `>=1.4.248`.
@@ -62,8 +64,8 @@ Recognized extensions: `.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.ogg`, `.opus`,
 
 ## Platform status
 
-- **macOS: verified** in v1.0.0.
-- **Windows and Linux adapters: unverified in v1.0.0.** They are written against the same player-adapter interface and unit-tested behind fakes, but no real-device testing was available, so treat Windows/Linux playback as best-effort until verified.
+- **macOS: verified** in v1.0.2.
+- **Windows and Linux adapters: unverified in v1.0.2.** They are written against the same player-adapter interface and unit-tested behind fakes, but no real-device testing was available, so treat Windows/Linux playback as best-effort until verified.
 
 ## Permissions
 

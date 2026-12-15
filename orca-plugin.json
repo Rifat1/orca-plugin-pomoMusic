@@ -4,12 +4,24 @@
   "execution": "trusted-worker",
   "id": "pomo-music",
   "name": "Pomo Music",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Focus timer with local-music playback: music pauses when the session ends.",
   "license": "MIT",
   "author": { "name": "Abdur Rahman Abul Hossain" },
   "repository": "https://github.com/Rifat1/orca-plugin-pomoMusic",
   "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Pomo Music panel showing an 08:32 focus countdown and the Now playing track Deep Focus Mix, beside its tracklist"
+  },
+  "screenshots": [
+    {
+      "path": "assets/demo.png",
+      "alt": "Pomo Music demo: focus-session panel with countdown ring and playback controls, next to the scrollable tracklist",
+      "caption": "Focus session with local playback and tracklist",
+      "theme": "dark"
+    }
+  ],
   "engines": { "orca": ">=1.4.248" },
   "pluginApi": 1,
   "main": "dist/worker.mjs",

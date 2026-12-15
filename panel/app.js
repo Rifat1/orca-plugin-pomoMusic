@@ -51,6 +51,7 @@ const els = {
   trackCount: $('trackCount'),
   trackList: $('trackList'),
   pauseSwitch: $('pauseSwitch'),
+  settingsDetails: $('settingsDetails'),
   volumeBtn: $('volumeBtn'),
   volRange: $('volRange'),
   volPct: $('volPct'),
@@ -64,7 +65,6 @@ let snapshot = null
 let snapshotAtMs = 0 // anchor time for local position derivation
 let folderEditorOpen = false
 let tracklistKey = '' // last rendered rows signature (avoids rebuilding on every ~1Hz post)
-let transientNotice = '' // command feedback (errors, "Queue shuffled"); cleared on next successful command
 let volDragging = false // a snapshot post must not fight the user's slider drag
 let volSendTimer = null
 
@@ -164,10 +164,8 @@ function renderClockAndSeek() {
 }
 
 function artistLine(track) {
-  const folder = folderPath()
-  if (!track) return folder
-  if (track.artist && folder) return `${track.artist} · ${folder}`
-  return track.artist || folder
+  if (!track) return ''
+  return track.artist || 'local file'
 }
 
 function paintVolume(shownPct, mutedVisual) {
@@ -224,15 +222,15 @@ function renderMain() {
     els.trackArtist.textContent = 'Paste a music folder path above to get started.'
   } else if (!hasLibrary) {
     els.trackTitle.textContent = 'No tracks found'
-    els.trackArtist.textContent = folderPath()
+    els.trackArtist.textContent = ''
   } else {
     els.trackTitle.textContent = 'Press play to start'
     els.trackArtist.textContent = `${snapshot.library.length} ${
       snapshot.library.length === 1 ? 'track' : 'tracks'
-    } · ${folderPath()}`
+    }`
   }
 
-  const lines = transientNotice ? [transientNotice, ...notices()] : notices()
+  const lines = notices()
   if (hasFolder && !hasLibrary && lines.length === 0) {
     lines.push('No playable music files were found in this folder.')
   }
@@ -314,9 +312,9 @@ function renderTracklist() {
 
     row.append(thumb, meta, time)
     row.addEventListener('click', () => {
-      void askCatching('selectTrack', { trackId: track.id }).then((ok) => {
-        if (ok) showMain()
-      })
+      void ask('selectTrack', { trackId: track.id })
+        .then(showMain)
+        .catch(() => {})
     })
     li.appendChild(row)
     els.trackList.appendChild(li)
@@ -340,7 +338,6 @@ function errorMessage(err) {
 
 async function ask(name, input = {}) {
   const snap = await window.orca.plugin.request(name, input)
-  transientNotice = ''
   if (snap) applySnapshot(snap)
   return snap
 }
@@ -348,14 +345,12 @@ async function ask(name, input = {}) {
 async function askCatching(name, input = {}) {
   try {
     await ask(name, input)
-    return true
   } catch (err) {
-    // Surface command failures in the notice area instead of throwing into
-    // the page. Kept in transientNotice so ~1Hz state posts do not erase it;
-    // the next successful command clears it.
-    transientNotice = errorMessage(err)
-    renderMain()
-    return false
+    // Surface command failures in the notice area instead of throwing
+    // into the page; the next successful snapshot replaces it.
+    const lines = [errorMessage(err)]
+    els.notice.hidden = false
+    els.notice.textContent = lines.join(' ')
   }
 }
 
@@ -364,13 +359,7 @@ async function askCatching(name, input = {}) {
 els.playBtn.addEventListener('click', () => void askCatching('togglePlay'))
 els.nextBtn.addEventListener('click', () => void askCatching('next'))
 els.previousBtn.addEventListener('click', () => void askCatching('previous'))
-els.shuffleBtn.addEventListener('click', async () => {
-  const ok = await askCatching('shuffle')
-  if (ok) {
-    transientNotice = 'Queue shuffled'
-    renderMain()
-  }
-})
+els.shuffleBtn.addEventListener('click', () => void askCatching('shuffle'))
 els.resetBtn.addEventListener('click', () => void askCatching('reset'))
 els.tracklistBtn.addEventListener('click', showTracklist)
 els.backBtn.addEventListener('click', showMain)
@@ -384,6 +373,18 @@ for (const btn of durationButtons) {
 els.pauseSwitch.addEventListener('click', () => {
   if (!snapshot) return
   void askCatching('setPauseAtEnd', { value: !snapshot.settings.pauseMusicAtEnd })
+})
+
+// Settings popover: close on outside click or Escape (native <details> only
+// toggles from its summary).
+document.addEventListener('click', (event) => {
+  const details = els.settingsDetails
+  if (details?.open && !details.contains(event.target)) {
+    details.removeAttribute('open')
+  }
+})
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') els.settingsDetails?.removeAttribute('open')
 })
 
 // --- volume ---------------------------------------------------------------------

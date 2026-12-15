@@ -10478,11 +10478,31 @@ var WorkerCore = class {
     this.emit();
     return this.getState();
   }
+  /**
+   * Picking a new focus length resets the clock to the full new length
+   * immediately, keeping the current track/queue playing untouched:
+   * playing re-anchors endsAt, paused replaces the frozen remaining,
+   * finished returns to idle (toggle-on) or resumes counting (toggle-off,
+   * where the music never stopped). Folder changes remain deferred.
+   */
   async setDurationMin(m) {
     this.settings = { ...this.settings, durationMin: m };
     await this.deps.saveSettings({ ...this.settings });
-    if (this.status === "idle") {
-      this.sessionDurationMin = m;
+    this.sessionDurationMin = m;
+    if (this.status === "playing") {
+      this.endsAtEpochMs = this.deps.now() + m * 6e4;
+    } else if (this.status === "paused") {
+      this.remainingMs = m * 6e4;
+    } else if (this.status === "finished") {
+      if (this.musicPlaying) {
+        this.status = "playing";
+        this.endsAtEpochMs = this.deps.now() + m * 6e4;
+        this.remainingMs = null;
+      } else {
+        this.status = "idle";
+        this.endsAtEpochMs = null;
+        this.remainingMs = null;
+      }
     }
     this.emit();
     return this.getState();

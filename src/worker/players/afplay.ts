@@ -42,7 +42,7 @@ export class AfplayPlayer extends PerTrackPlayer {
   protected killChild(child: ChildProcess, paused: boolean): void {
     if (paused) {
       // SIGTERM stays pending on a stopped process; SIGKILL does not.
-      child.kill('SIGCONT')
+      // (No SIGCONT first: that would briefly resume audio before dying.)
       child.kill('SIGKILL')
     } else {
       child.kill()

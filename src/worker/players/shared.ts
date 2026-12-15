@@ -35,6 +35,16 @@ export function guardStdin(child: ChildProcess): void {
   child.stdin?.on('error', () => {})
 }
 
+/** Best-effort signal delivery: a dead child must never throw into pause/resume/kill paths. */
+export function signalChild(child: ChildProcess | null | undefined, sig: string): void {
+  if (!child) return
+  try {
+    child.kill(sig)
+  } catch {
+    // Process already gone; its exit handler reports the end.
+  }
+}
+
 /** Best-effort stdin write: synchronous failures are swallowed (async ones hit guardStdin). */
 export function writeToStdin(child: ChildProcess | null | undefined, text: string): void {
   if (!child) return

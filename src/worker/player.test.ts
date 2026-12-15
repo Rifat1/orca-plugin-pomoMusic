@@ -26,6 +26,7 @@ interface FakeChild extends EventEmitter {
   stdout: PassThrough
   stderr: PassThrough
   killed: boolean
+  signals: string[]
   kill: (signal?: string) => boolean
 }
 
@@ -42,9 +43,13 @@ function fakeChild(): FakeChild {
   child.stdout = new PassThrough()
   child.stderr = new PassThrough()
   child.killed = false
-  child.kill = () => {
+  child.signals = []
+  child.kill = (signal?: string) => {
+    const sig = signal ?? 'SIGTERM'
+    child.signals.push(sig)
     child.killed = true
-    child.emit('exit', 0, null)
+    // Stop/continue signals freeze/resume a real process; they do not exit it.
+    if (sig !== 'SIGSTOP' && sig !== 'SIGCONT') child.emit('exit', 0, null)
     return true
   }
   return child
@@ -253,9 +258,9 @@ test('mpv adapter sends loadfile/pause over IPC, tracks time-pos, ends on EOF + 
   }
 })
 
-// --- ffplay stdin toggle + estimated position ---------------------------------
+// --- ffplay signal pause + estimated position ---------------------------------
 
-test('ffplay adapter toggles pause via stdin space and estimates position from play time', async () => {
+test('ffplay adapter pauses via SIGSTOP/SIGCONT (stdin keys are unreachable) and estimates position', async () => {
   const child = fakeChild()
   const spawnCalls: Array<{ cmd: string; args: string[] }> = []
   const fakeSpawn = ((cmd: string, args: string[]) => {
@@ -281,12 +286,13 @@ test('ffplay adapter toggles pause via stdin space and estimates position from p
     assert.equal(player.positionSec(), 5)
 
     await player.pause()
-    assert.equal(child.stdin.written.join(''), ' ')
+    assert.deepEqual(child.signals, ['SIGSTOP'])
+    assert.equal(child.stdin.written.join(''), '')
     nowMs += 10_000
     assert.equal(player.positionSec(), 5)
 
     await player.resume()
-    assert.equal(child.stdin.written.join(''), '  ')
+    assert.deepEqual(child.signals, ['SIGSTOP', 'SIGCONT'])
     nowMs += 3_000
     assert.equal(player.positionSec(), 8)
 

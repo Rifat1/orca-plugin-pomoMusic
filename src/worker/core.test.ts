@@ -849,6 +849,20 @@ test('persisted volume and muted survive init; unmute restores stored level', as
   assert.equal(lastGain(h), 0.33)
 })
 
+test('volume survives timer-end pause and fresh play after finish', async () => {
+  const h = makeHarness()
+  await h.core.init()
+  await h.core.play()
+  await h.core.setVolume(40)
+  h.advance(600_000)
+  h.core.tick()
+  assert.equal(h.core.getState().status, 'finished')
+  assert.equal(h.player.pauseCalls, 1)
+  const again = await h.core.togglePlay()
+  assert.equal(again.status, 'playing')
+  assert.equal(lastGain(h), 0.4)
+})
+
 test('setVolume clamps out-of-range levels and caps gain at 1.0', async () => {
   const h = makeHarness()
   await h.core.init()

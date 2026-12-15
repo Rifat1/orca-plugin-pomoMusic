@@ -69,3 +69,15 @@ export function colorForSeed(seed) {
   if (secondIndex === firstIndex) secondIndex = (firstIndex + 1) % PALETTE.length
   return `linear-gradient(135deg, ${PALETTE[firstIndex]}, ${PALETTE[secondIndex]})`
 }
+
+/** Clamp a volume level to an integer 0-100; non-finite input falls back to the 70% default. */
+export function clampVolumePercent(level) {
+  const n = Number(level)
+  if (!Number.isFinite(n)) return 70
+  return Math.min(100, Math.max(0, Math.round(n)))
+}
+
+/** Percent the slider/label should show: 0 while muted, regardless of stored level. */
+export function effectiveVolumePercent(volume, muted) {
+  return muted ? 0 : clampVolumePercent(volume)
+}

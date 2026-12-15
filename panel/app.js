@@ -2,7 +2,14 @@
 // (getState on load + 'state' posts). A 1s local tick derives the
 // clock / ring / seek from the snapshot anchors; it never polls
 // the worker and writes nothing to localStorage.
-import { formatClock, formatTrackTime, ringOffset, colorForSeed } from './format.js'
+import {
+  clampVolumePercent,
+  effectiveVolumePercent,
+  formatClock,
+  formatTrackTime,
+  ringOffset,
+  colorForSeed,
+} from './format.js'
 
 const RING_CIRCUMFERENCE = 728.85
 
@@ -44,7 +51,11 @@ const els = {
   trackCount: $('trackCount'),
   trackList: $('trackList'),
   pauseSwitch: $('pauseSwitch'),
-  settingsDetails: $('settingsDetails'),
+  volumeBtn: $('volumeBtn'),
+  volRange: $('volRange'),
+  volPct: $('volPct'),
+  volIconOn: $('volIconOn'),
+  volIconOff: $('volIconOff'),
 }
 const durationButtons = [...document.querySelectorAll('.durations button')]
 
@@ -53,6 +64,9 @@ let snapshot = null
 let snapshotAtMs = 0 // anchor time for local position derivation
 let folderEditorOpen = false
 let tracklistKey = '' // last rendered rows signature (avoids rebuilding on every ~1Hz post)
+let transientNotice = '' // command feedback (errors, "Queue shuffled"); cleared on next successful command
+let volDragging = false // a snapshot post must not fight the user's slider drag
+let volSendTimer = null
 
 function currentTrack() {
   if (!snapshot || !snapshot.currentTrackId) return null
@@ -156,6 +170,23 @@ function artistLine(track) {
   return track.artist || folder
 }
 
+function paintVolume(shownPct, mutedVisual) {
+  els.volRange.value = String(shownPct)
+  els.volRange.style.setProperty('--fill', `${shownPct}%`)
+  els.volRange.setAttribute('aria-valuetext', `${shownPct} percent`)
+  els.volPct.textContent = `${shownPct}%`
+  els.volIconOn.hidden = mutedVisual
+  els.volIconOff.hidden = !mutedVisual
+  els.volumeBtn.setAttribute('aria-label', mutedVisual ? 'Unmute' : 'Mute')
+}
+
+function renderVolume() {
+  if (!snapshot || volDragging) return
+  const settings = snapshot.settings || {}
+  const eff = effectiveVolumePercent(settings.volume, settings.muted)
+  paintVolume(eff, eff === 0)
+}
+
 function renderMain() {
   if (!snapshot) return
   els.sessionLabel.textContent = `Focus session · ${sessionMinutes()} min`
@@ -190,7 +221,7 @@ function renderMain() {
     els.trackArtist.textContent = artistLine(track)
   } else if (!hasFolder) {
     els.trackTitle.textContent = 'No folder chosen'
-    els.trackArtist.textContent = 'Paste a music folder path below to get started.'
+    els.trackArtist.textContent = 'Paste a music folder path above to get started.'
   } else if (!hasLibrary) {
     els.trackTitle.textContent = 'No tracks found'
     els.trackArtist.textContent = folderPath()
@@ -201,7 +232,7 @@ function renderMain() {
     } · ${folderPath()}`
   }
 
-  const lines = notices()
+  const lines = transientNotice ? [transientNotice, ...notices()] : notices()
   if (hasFolder && !hasLibrary && lines.length === 0) {
     lines.push('No playable music files were found in this folder.')
   }
@@ -225,6 +256,7 @@ function renderMain() {
   els.changeFolderLink.hidden = editorVisible
   els.folderCancel.hidden = !hasFolder
 
+  renderVolume()
   renderClockAndSeek()
 }
 
@@ -282,9 +314,9 @@ function renderTracklist() {
 
     row.append(thumb, meta, time)
     row.addEventListener('click', () => {
-      void ask('selectTrack', { trackId: track.id })
-        .then(showMain)
-        .catch(() => {})
+      void askCatching('selectTrack', { trackId: track.id }).then((ok) => {
+        if (ok) showMain()
+      })
     })
     li.appendChild(row)
     els.trackList.appendChild(li)
@@ -308,6 +340,7 @@ function errorMessage(err) {
 
 async function ask(name, input = {}) {
   const snap = await window.orca.plugin.request(name, input)
+  transientNotice = ''
   if (snap) applySnapshot(snap)
   return snap
 }
@@ -315,12 +348,14 @@ async function ask(name, input = {}) {
 async function askCatching(name, input = {}) {
   try {
     await ask(name, input)
+    return true
   } catch (err) {
-    // Surface command failures in the notice area instead of throwing
-    // into the page; the next successful snapshot replaces it.
-    const lines = [errorMessage(err)]
-    els.notice.hidden = false
-    els.notice.textContent = lines.join(' ')
+    // Surface command failures in the notice area instead of throwing into
+    // the page. Kept in transientNotice so ~1Hz state posts do not erase it;
+    // the next successful command clears it.
+    transientNotice = errorMessage(err)
+    renderMain()
+    return false
   }
 }
 
@@ -329,7 +364,13 @@ async function askCatching(name, input = {}) {
 els.playBtn.addEventListener('click', () => void askCatching('togglePlay'))
 els.nextBtn.addEventListener('click', () => void askCatching('next'))
 els.previousBtn.addEventListener('click', () => void askCatching('previous'))
-els.shuffleBtn.addEventListener('click', () => void askCatching('shuffle'))
+els.shuffleBtn.addEventListener('click', async () => {
+  const ok = await askCatching('shuffle')
+  if (ok) {
+    transientNotice = 'Queue shuffled'
+    renderMain()
+  }
+})
 els.resetBtn.addEventListener('click', () => void askCatching('reset'))
 els.tracklistBtn.addEventListener('click', showTracklist)
 els.backBtn.addEventListener('click', showMain)
@@ -344,6 +385,37 @@ els.pauseSwitch.addEventListener('click', () => {
   if (!snapshot) return
   void askCatching('setPauseAtEnd', { value: !snapshot.settings.pauseMusicAtEnd })
 })
+
+// --- volume ---------------------------------------------------------------------
+
+function sendVolume(level) {
+  if (volSendTimer) clearTimeout(volSendTimer)
+  volSendTimer = setTimeout(() => {
+    volSendTimer = null
+    void askCatching('setVolume', { level })
+  }, 80)
+}
+
+els.volRange.addEventListener('input', () => {
+  volDragging = true
+  const level = clampVolumePercent(Number(els.volRange.value))
+  paintVolume(level, level === 0)
+  sendVolume(level)
+})
+
+els.volRange.addEventListener('change', () => {
+  const level = clampVolumePercent(Number(els.volRange.value))
+  volDragging = false
+  if (volSendTimer) {
+    clearTimeout(volSendTimer)
+    volSendTimer = null
+    void askCatching('setVolume', { level })
+  } else {
+    renderVolume()
+  }
+})
+
+els.volumeBtn.addEventListener('click', () => void askCatching('toggleMute'))
 
 els.changeFolderLink.addEventListener('click', (event) => {
   event.preventDefault()

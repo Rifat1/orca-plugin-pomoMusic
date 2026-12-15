@@ -10340,8 +10340,18 @@ function shuffleUpcoming(queue, currentIndex, rng = Math.random) {
 var DEFAULT_SETTINGS = {
   folderPath: "",
   durationMin: 10,
-  pauseMusicAtEnd: true
+  pauseMusicAtEnd: true,
+  volume: 70,
+  muted: false
 };
+function clampVolumeLevel(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(100, Math.max(0, Math.round(n)));
+}
+function sanitizeVolume(value) {
+  return Number.isFinite(Number(value)) ? clampVolumeLevel(value) : 70;
+}
 var IMMEDIATE_FAILURE_WINDOW_MS = 1e3;
 var MAX_CONSECUTIVE_IMMEDIATE_FAILURES = 3;
 var WorkerCore = class {
@@ -10375,9 +10385,29 @@ var WorkerCore = class {
   consecutiveImmediateFailures = 0;
   // Segment start of the current track: last successful play() or resume().
   currentTrackSegmentStartMs = null;
+  // Last slider level above zero, so unmuting after dragging to 0 (or a
+  // restart with volume 0) restores the previous level, not the 70% default.
+  lastNonZeroVolume = 70;
+  /** Effective playback gain 0..1 (capped at 1.0): silent while muted. */
+  effectiveGain() {
+    if (this.settings.muted) return 0;
+    return Math.min(1, Math.max(0, this.settings.volume / 100));
+  }
+  async applyGain() {
+    try {
+      await this.deps.player.setVolume?.(this.effectiveGain());
+    } catch {
+    }
+  }
   async init() {
     const loaded = await this.deps.loadSettings();
-    this.settings = { ...loaded };
+    this.settings = {
+      ...loaded,
+      volume: sanitizeVolume(loaded.volume),
+      muted: typeof loaded.muted === "boolean" ? loaded.muted : false
+    };
+    this.lastNonZeroVolume = this.settings.volume > 0 ? this.settings.volume : 70;
+    await this.applyGain();
     this.status = "idle";
     this.queue = [];
     this.currentIndex = -1;
@@ -10460,6 +10490,36 @@ var WorkerCore = class {
   async setPauseAtEnd(v) {
     this.settings = { ...this.settings, pauseMusicAtEnd: v };
     await this.deps.saveSettings({ ...this.settings });
+    this.emit();
+    return this.getState();
+  }
+  /** Slider level 0–100 (clamped). Level > 0 unmutes; level 0 is silent but remembers the last non-zero level. */
+  async setVolume(level) {
+    const v = clampVolumeLevel(level);
+    this.settings = { ...this.settings, volume: v };
+    if (v > 0) {
+      this.settings.muted = false;
+      this.lastNonZeroVolume = v;
+    } else {
+      this.settings.muted = true;
+    }
+    await this.deps.saveSettings({ ...this.settings });
+    await this.applyGain();
+    this.emit();
+    return this.getState();
+  }
+  /** Speaker toggle: muting keeps the level; unmuting restores the last non-zero level. */
+  async toggleMute() {
+    if (this.effectiveGain() > 0) {
+      this.settings = { ...this.settings, muted: true };
+    } else {
+      this.settings = { ...this.settings, muted: false };
+      if (this.settings.volume === 0) {
+        this.settings.volume = this.lastNonZeroVolume;
+      }
+    }
+    await this.deps.saveSettings({ ...this.settings });
+    await this.applyGain();
     this.emit();
     return this.getState();
   }
@@ -10703,6 +10763,7 @@ var WorkerCore = class {
       this.currentTrackSegmentStartMs = this.deps.now();
       this.trackStartedInPlayer = true;
       this.musicPlaying = true;
+      await this.applyGain();
       this.emit();
       return true;
     }
@@ -15681,6 +15742,28 @@ function guardStdin(child) {
   child.stdin?.on("error", () => {
   });
 }
+function signalChild(child, sig) {
+  if (!child) return;
+  try {
+    child.kill(sig);
+  } catch {
+  }
+}
+function clampGain(gain) {
+  const n = Number(gain);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0;
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+async function rampGain(from, to, apply, isCurrent) {
+  const steps = 4;
+  for (let i = 1; i <= steps; i += 1) {
+    if (!isCurrent()) return;
+    await apply(from + (to - from) * i / steps);
+    if (i < steps) await sleep(20);
+  }
+}
 function writeToStdin(child, text) {
   if (!child) return;
   try {
@@ -15739,6 +15822,13 @@ var PerTrackPlayer = class {
   intentionalEnd = false;
   disposed = false;
   endedCb = null;
+  /** Current target gain (0..1) and the gain baked into the running spawn. */
+  gain = 1;
+  spawnGain = 1;
+  currentPath = null;
+  /** True while gain 0 signal-stops the process (mute), independent of pause. */
+  mutedStop = false;
+  respawnTimer = null;
   constructor(config) {
     this.kind = config.kind;
     this.id = nextInstanceId(config.kind);
@@ -15768,11 +15858,20 @@ var PerTrackPlayer = class {
   }
   async play(path) {
     if (this.disposed) throw new Error(`${this.kind} player disposed`);
+    this.currentPath = path;
+    await this.spawnTrack(path, 0);
+  }
+  /** (Re)spawn the process for `path` at `seekSec`, suppressing the old child's end. */
+  async spawnTrack(path, seekSec) {
+    this.intentionalEnd = true;
     this.killCurrent();
     this.intentionalEnd = false;
-    const spec = this.spawnSpec(path);
+    this.mutedStop = false;
+    this.clearRespawnTimer();
+    const spec = this.spawnSpec(path, seekSec);
     const child = this.spawnFn(spec.command, spec.args, { stdio: spec.stdio });
     this.child = child;
+    this.spawnGain = this.gain;
     guardStdin(child);
     child.stderr?.on("data", () => {
     });
@@ -15794,6 +15893,62 @@ var PerTrackPlayer = class {
     this.trackLoaded = true;
     this.paused = false;
     this.clock.reset();
+    if (seekSec > 0) this.clock.rebase(seekSec);
+  }
+  /** Restart the current track at `seekSec` (e.g. to apply a new spawn-time gain), preserving pause state. */
+  async respawnAt(seekSec) {
+    if (this.disposed || !this.trackLoaded || !this.currentPath || !this.child) return;
+    const wasPaused = this.paused;
+    await this.spawnTrack(this.currentPath, seekSec);
+    if (wasPaused && this.child) {
+      this.doPause(this.child);
+      this.paused = true;
+      this.clock.pause();
+    }
+  }
+  clearRespawnTimer() {
+    if (this.respawnTimer) {
+      clearTimeout(this.respawnTimer);
+      this.respawnTimer = null;
+    }
+  }
+  /** Coalesce rapid gain changes into one trailing respawn. */
+  scheduleRespawn() {
+    this.clearRespawnTimer();
+    this.respawnTimer = setTimeout(() => {
+      this.respawnTimer = null;
+      void this.respawnAt(this.clock.positionSec());
+    }, 90);
+  }
+  /** Live gain change while a track is sounding. Default: respawn at position (spawn-time gain backends). */
+  async onGainChangedWhilePlaying(_gain) {
+    this.scheduleRespawn();
+  }
+  /**
+   * Set playback gain 0..1. Gain 0 signal-stops the process (mute) regardless
+   * of pause state; a positive gain releases the mute-stop. Level changes
+   * whose gain differs from the spawn gain go through
+   * `onGainChangedWhilePlaying`. Before any track, the gain is simply stored
+   * for the next spawn.
+   */
+  async setVolume(gainRaw) {
+    const gain = clampGain(gainRaw);
+    this.gain = gain;
+    if (this.disposed || !this.trackLoaded || !this.child) return;
+    if (gain === 0) {
+      if (!this.mutedStop) {
+        this.mutedStop = true;
+        if (!this.paused) this.doPause(this.child);
+      }
+      return;
+    }
+    if (this.mutedStop) {
+      this.mutedStop = false;
+      if (!this.paused) this.doResume(this.child);
+    }
+    if (Math.abs(gain - this.spawnGain) >= 1e-3) {
+      await this.onGainChangedWhilePlaying(gain);
+    }
   }
   async pause() {
     if (this.disposed || !this.child || !this.trackLoaded || this.paused) return;
@@ -15810,6 +15965,8 @@ var PerTrackPlayer = class {
   async stop() {
     this.intentionalEnd = true;
     this.trackLoaded = false;
+    this.mutedStop = false;
+    this.clearRespawnTimer();
     this.clock.stop();
     if (this.child) this.beforeKill(this.child);
     this.killCurrent();
@@ -15826,6 +15983,8 @@ var PerTrackPlayer = class {
     this.disposed = true;
     this.intentionalEnd = true;
     this.trackLoaded = false;
+    this.mutedStop = false;
+    this.clearRespawnTimer();
     if (this.child) this.beforeKill(this.child);
     this.killCurrent();
     this.paused = false;
@@ -15834,7 +15993,7 @@ var PerTrackPlayer = class {
   killCurrent() {
     if (!this.child) return;
     try {
-      this.killChild(this.child, this.paused);
+      this.killChild(this.child, this.paused || this.mutedStop);
     } catch {
     }
     this.child = null;
@@ -15848,7 +16007,13 @@ var AfplayPlayer = class extends PerTrackPlayer {
     super({ kind: "afplay", unplayable: UNPLAYABLE, spawnFn: opts.spawnFn ?? spawn, now: opts.now });
   }
   spawnSpec(path) {
-    return { command: "afplay", args: [path], stdio: ["ignore", "ignore", "pipe"] };
+    return {
+      command: "afplay",
+      args: ["-v", String(clampGain(this.gain)), path],
+      stdio: ["ignore", "ignore", "pipe"]
+    };
+  }
+  async onGainChangedWhilePlaying(_gain) {
   }
   doPause(child) {
     signal(child, "SIGSTOP");
@@ -15858,7 +16023,6 @@ var AfplayPlayer = class extends PerTrackPlayer {
   }
   killChild(child, paused) {
     if (paused) {
-      child.kill("SIGCONT");
       child.kill("SIGKILL");
     } else {
       child.kill();
@@ -15878,18 +16042,28 @@ var FfplayPlayer = class extends PerTrackPlayer {
   constructor(opts = {}) {
     super({ kind: "ffplay", unplayable: [], spawnFn: opts.spawnFn ?? spawn2, now: opts.now });
   }
-  spawnSpec(path) {
+  spawnSpec(path, seekSec) {
+    const args = ["-nodisp", "-autoexit", "-loglevel", "quiet"];
+    if (seekSec > 0.05) args.push("-ss", seekSec.toFixed(2));
+    args.push("-volume", String(Math.round(clampGain(this.gain) * 100)), path);
     return {
       command: "ffplay",
-      args: ["-nodisp", "-autoexit", "-loglevel", "quiet", path],
+      args,
       stdio: ["pipe", "ignore", "pipe"]
     };
   }
   doPause(child) {
-    writeToStdin(child, " ");
+    signalChild(child, "SIGSTOP");
   }
   doResume(child) {
-    writeToStdin(child, " ");
+    signalChild(child, "SIGCONT");
+  }
+  killChild(child, paused) {
+    if (paused) {
+      signalChild(child, "SIGKILL");
+    } else {
+      child.kill();
+    }
   }
 };
 
@@ -15914,13 +16088,22 @@ var GStreamerPlayer = class extends PerTrackPlayer {
     };
   }
   doPause(child) {
-    writeToStdin(child, "p");
+    signalChild(child, "SIGSTOP");
   }
   doResume(child) {
-    writeToStdin(child, "p");
+    signalChild(child, "SIGCONT");
+  }
+  killChild(child, paused) {
+    if (paused) {
+      signalChild(child, "SIGKILL");
+    } else {
+      child.kill();
+    }
   }
   beforeKill(child) {
     writeToStdin(child, "q");
+  }
+  async onGainChangedWhilePlaying(_gain) {
   }
 };
 
@@ -15955,6 +16138,8 @@ var MpvPlayer = class {
   endedNotified = false;
   disposed = false;
   endedCb = null;
+  gain = 1;
+  volumeRamp = 0;
   constructor(opts = {}) {
     this.spawnFn = opts.spawnFn ?? spawn4;
     this.socketPath = opts.socketPath ?? defaultSocketPath();
@@ -15984,6 +16169,21 @@ var MpvPlayer = class {
   async resume() {
     if (this.disposed || !this.trackLoaded) return;
     await this.send({ command: ["set_property", "pause", false] });
+  }
+  async setVolume(gainRaw) {
+    const target = clampGain(gainRaw);
+    const from = this.gain;
+    this.gain = target;
+    if (this.disposed || !this.child || !this.socket || this.socket.destroyed) return;
+    const token = ++this.volumeRamp;
+    await rampGain(
+      from,
+      target,
+      async (g) => {
+        await this.send({ command: ["set_property", "volume", Math.round(g * 100)] });
+      },
+      () => token === this.volumeRamp && !this.disposed
+    );
   }
   async stop() {
     this.intentionalEnd = true;
@@ -16034,7 +16234,8 @@ var MpvPlayer = class {
         "--no-video",
         "--idle=yes",
         `--input-ipc-server=${this.socketPath}`,
-        "--really-quiet"
+        "--really-quiet",
+        `--volume=${Math.round(clampGain(this.gain) * 100)}`
       ],
       { stdio: ["ignore", "ignore", "pipe"] }
     );
@@ -16179,6 +16380,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     elseif ($cmd -eq 'pause') { $player.Pause() }
     elseif ($cmd -eq 'resume') { $player.Play() }
     elseif ($cmd -eq 'stop') { $player.Stop() }
+    elseif ($cmd -eq 'volume') { $player.Volume = [double]$parts[1] }
     elseif ($cmd -eq 'position') {
       $pos = 0
       if ($player.NaturalDuration.HasTimeSpan) { $pos = $player.Position.TotalSeconds }
@@ -16203,6 +16405,8 @@ var WindowsMediaPlayer = class {
   intentionalEnd = false;
   disposed = false;
   endedCb = null;
+  gain = 1;
+  volumeRamp = 0;
   constructor(opts = {}) {
     this.spawnFn = opts.spawnFn ?? spawn5;
     this.clock = new EstimatedClock(opts.now ?? Date.now);
@@ -16222,6 +16426,22 @@ var WindowsMediaPlayer = class {
     this.paused = false;
     this.clock.reset();
     this.writeLine(`play|${path}`);
+    this.writeLine(`volume|${Math.round(clampGain(this.gain) * 100)}`);
+  }
+  async setVolume(gainRaw) {
+    const target = clampGain(gainRaw);
+    const from = this.gain;
+    this.gain = target;
+    if (this.disposed || !this.child) return;
+    const token = ++this.volumeRamp;
+    await rampGain(
+      from,
+      target,
+      async (g) => {
+        this.writeLine(`volume|${Math.round(g * 100)}`);
+      },
+      () => token === this.volumeRamp && !this.disposed
+    );
   }
   async pause() {
     if (this.disposed || !this.child || !this.trackLoaded || this.paused) return;
@@ -16375,6 +16595,8 @@ var NoPlayerAdapter = class {
       "No media player available. Install mpv or ffmpeg (macOS also works zero-install via afplay)."
     );
   }
+  async setVolume(_gain) {
+  }
   async pause() {
   }
   async resume() {
@@ -16460,15 +16682,19 @@ function pathProbe(command) {
 }
 async function loadSettings(orca) {
   try {
-    const [folderPath, durationMin, pauseMusicAtEnd] = await Promise.all([
+    const [folderPath, durationMin, pauseMusicAtEnd, volume, muted] = await Promise.all([
       orca.storage.get("folderPath"),
       orca.storage.get("durationMin"),
-      orca.storage.get("pauseMusicAtEnd")
+      orca.storage.get("pauseMusicAtEnd"),
+      orca.storage.get("volume"),
+      orca.storage.get("muted")
     ]);
     return {
       folderPath: typeof folderPath === "string" ? folderPath : "",
       durationMin: typeof durationMin === "number" && Number.isFinite(durationMin) && durationMin > 0 ? durationMin : DEFAULT_DURATION_MIN,
-      pauseMusicAtEnd: typeof pauseMusicAtEnd === "boolean" ? pauseMusicAtEnd : true
+      pauseMusicAtEnd: typeof pauseMusicAtEnd === "boolean" ? pauseMusicAtEnd : true,
+      volume: typeof volume === "number" && Number.isFinite(volume) ? Math.min(100, Math.max(0, Math.round(volume))) : 70,
+      muted: typeof muted === "boolean" ? muted : false
     };
   } catch {
     return { ...DEFAULT_SETTINGS2 };
@@ -16478,6 +16704,8 @@ async function saveSettings(orca, settings) {
   await orca.storage.set("folderPath", settings.folderPath);
   await orca.storage.set("durationMin", settings.durationMin);
   await orca.storage.set("pauseMusicAtEnd", settings.pauseMusicAtEnd);
+  await orca.storage.set("volume", settings.volume);
+  await orca.storage.set("muted", settings.muted);
 }
 function formatCountdown(totalSec) {
   const sec = Math.max(0, Math.floor(totalSec));
@@ -16522,6 +16750,9 @@ var EndedSerializingPlayer = class {
   }
   play(path) {
     return this.innerPlayer.play(path);
+  }
+  setVolume(gain) {
+    return this.innerPlayer.setVolume(gain);
   }
   pause() {
     return this.innerPlayer.pause();
@@ -16693,6 +16924,17 @@ function activate(orca) {
       return core.setPauseAtEnd(value);
     })
   );
+  orca.panels.handle(
+    "setVolume",
+    (input) => serialized(() => {
+      const level = input?.level;
+      if (typeof level !== "number" || !Number.isFinite(level)) {
+        throw new Error("Invalid volume level.");
+      }
+      return core.setVolume(level);
+    })
+  );
+  orca.panels.handle("toggleMute", () => serialized(() => core.toggleMute()));
   orca.panels.handle(
     "selectTrack",
     (input) => serialized(() => {

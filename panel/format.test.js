@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { formatClock, formatTrackTime, ringOffset, colorForSeed } from './format.js'
+import {
+  clampVolumePercent,
+  effectiveVolumePercent,
+  formatClock,
+  formatTrackTime,
+  ringOffset,
+  colorForSeed,
+} from './format.js'
 
 test('formatClock formats seconds as MM:SS', () => {
   assert.equal(formatClock(512), '08:32')
@@ -41,4 +48,19 @@ test('colorForSeed returns a gradient built from the tracklist palette', () => {
   const css = colorForSeed(7)
   assert.match(css, /gradient/)
   assert.match(css, /#[0-9a-f]{6}/i)
+})
+
+test('clampVolumePercent clamps to 0-100 and falls back to 70 for non-finite input', () => {
+  assert.equal(clampVolumePercent(40), 40)
+  assert.equal(clampVolumePercent(150), 100)
+  assert.equal(clampVolumePercent(-5), 0)
+  assert.equal(clampVolumePercent(33.6), 34)
+  assert.equal(clampVolumePercent(Number.NaN), 70)
+  assert.equal(clampVolumePercent(undefined), 70)
+})
+
+test('effectiveVolumePercent is 0 while muted regardless of the stored level', () => {
+  assert.equal(effectiveVolumePercent(70, false), 70)
+  assert.equal(effectiveVolumePercent(70, true), 0)
+  assert.equal(effectiveVolumePercent(0, false), 0)
 })

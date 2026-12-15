@@ -18,9 +18,6 @@ body {
   margin: 0;
   min-height: 100vh;
   min-height: 100dvh;
-  display: grid;
-  place-items: center;
-  padding: 24px;
   background: var(--bg);
   color: var(--ink);
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
@@ -33,11 +30,13 @@ button, input { font: inherit; }
 a { color: inherit; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
+/* Flush with the Orca panel edges (no inset card frame); bottom padding
+   clears Orca's floating sidebar button at the panel's bottom-right corner. */
 .plugin {
   width: 100%;
-  max-width: 396px;
-  border: 1px solid var(--line);
-  border-radius: 16px;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding-bottom: 64px;
   background: var(--panel);
   overflow: hidden;
 }
@@ -234,6 +233,64 @@ a { color: inherit; }
   color: #1a0f0b;
 }
 
+/* Volume: slim row under the transport; fill driven by --fill (state value). */
+.volume { display: flex; align-items: center; gap: 10px; margin-top: 16px; color: var(--muted); }
+.volume svg { flex: none; display: block; }
+.vol-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .16s ease, transform .16s ease;
+}
+.vol-btn:hover { color: var(--ink); }
+.vol-btn:active { transform: scale(.94); }
+.vol-range {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: 16px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.vol-range::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--accent) 0 var(--fill, 70%), #2b2b32 var(--fill, 70%) 100%);
+}
+.vol-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -4px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--sand);
+  cursor: pointer;
+}
+.vol-range::-moz-range-track { height: 3px; border-radius: 3px; background: #2b2b32; }
+.vol-range::-moz-range-progress { height: 3px; border-radius: 3px; background: var(--accent); }
+.vol-range::-moz-range-thumb { width: 11px; height: 11px; border: 0; border-radius: 50%; background: var(--sand); cursor: pointer; }
+.vol-pct {
+  flex: none;
+  min-width: 30px;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--faint);
+  opacity: .75;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .behaviour {
   display: flex;
   align-items: center;
@@ -326,11 +383,10 @@ a { color: inherit; }
 .tracklist {
   display: flex;
   flex-direction: column;
-  width: 396px;
-  max-width: 100%;
-  max-height: 724px;
-  border: 1px solid var(--line);
-  border-radius: 16px;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  padding-bottom: 64px;
   background: var(--panel);
   overflow: hidden;
 }
@@ -435,9 +491,7 @@ button.tl-row {
 }
 
 @media (max-width: 440px) {
-  body { padding: 12px; }
   .art, .art-wrap { width: 200px; height: 200px; }
   .ring { width: 220px; height: 220px; margin: -10px 0 0 -10px; }
   .clock { font-size: 64px; }
-  .tracklist { width: 100%; }
 }

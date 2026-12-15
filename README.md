@@ -11,7 +11,7 @@ From the Orca directory: <https://orca.dev/plugins/rifat1/orca-plugin-pomomusic>
 Or install directly from GitHub:
 
 ```bash
-orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.2
+orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.3
 ```
 
 Requires Orca `>=1.4.248`.
@@ -37,6 +37,8 @@ Approve the capabilities Orca lists when prompted (see [Permissions](#permission
 3. Pick a session length from the focus-length popover: **5, 10, 15, or 25 minutes** (default 10).
 4. Optionally toggle **Pause music at timer end** (on by default). When it's on, the music pauses and you get a "Focus session complete" notification at 00:00. When it's off, the countdown stops at 00:00 and the music keeps playing.
 5. Press play. Tracks are shuffled to fill the session; if your whole folder is shorter than one session, playback loops with a reshuffle. Clicking a track in the tracklist starts a session from that track. Transport controls (previous, next, shuffle) don't reset the clock, and **Reset** stops the session and returns to idle.
+
+The slider under the transport sets this plugin's playback volume only (not system volume): drag it or use the arrow keys, click the speaker icon to mute/unmute. It starts at 70%, is remembered across restarts, and stays put across track changes and pauses. On macOS with only the built-in `afplay` backend, level changes apply from the next track (mute/unmute always act immediately).
 
 Changing the duration or folder *during* a session doesn't disturb the running session — the new value is stored and applies at the next session (or immediately on Reset).
 
@@ -64,8 +66,8 @@ Recognized extensions: `.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.ogg`, `.opus`,
 
 ## Platform status
 
-- **macOS: verified** in v1.0.2.
-- **Windows and Linux adapters: unverified in v1.0.2.** They are written against the same player-adapter interface and unit-tested behind fakes, but no real-device testing was available, so treat Windows/Linux playback as best-effort until verified.
+- **macOS: verified** in v1.0.3.
+- **Windows and Linux adapters: unverified in v1.0.3.** They are written against the same player-adapter interface and unit-tested behind fakes, but no real-device testing was available, so treat Windows/Linux playback as best-effort until verified.
 
 ## Permissions
 

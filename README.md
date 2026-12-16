@@ -11,7 +11,7 @@ From the Orca directory: <https://orca.dev/plugins/rifat1/orca-plugin-pomomusic>
 Or install directly from GitHub:
 
 ```bash
-orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.4
+orca plugin install Rifat1/orca-plugin-pomoMusic@v1.0.5
 ```
 
 Requires Orca `>=1.4.248`.

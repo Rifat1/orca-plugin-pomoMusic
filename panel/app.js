@@ -168,6 +168,13 @@ function artistLine(track) {
   return track.artist || 'local file'
 }
 
+// Title/artist are visually truncated to one line (styles.css); keep the
+// full text on the title attribute so it stays available on hover.
+function setTrackText(el, text) {
+  el.textContent = text
+  el.title = text
+}
+
 function paintVolume(shownPct, mutedVisual) {
   els.volRange.value = String(shownPct)
   els.volRange.style.setProperty('--fill', `${shownPct}%`)
@@ -215,19 +222,20 @@ function renderMain() {
 
   // Now-playing block + empty states.
   if (track) {
-    els.trackTitle.textContent = track.title
-    els.trackArtist.textContent = artistLine(track)
+    setTrackText(els.trackTitle, track.title)
+    setTrackText(els.trackArtist, artistLine(track))
   } else if (!hasFolder) {
-    els.trackTitle.textContent = 'No folder chosen'
-    els.trackArtist.textContent = 'Paste a music folder path above to get started.'
+    setTrackText(els.trackTitle, 'No folder chosen')
+    setTrackText(els.trackArtist, 'Paste a music folder path above to get started.')
   } else if (!hasLibrary) {
-    els.trackTitle.textContent = 'No tracks found'
-    els.trackArtist.textContent = ''
+    setTrackText(els.trackTitle, 'No tracks found')
+    setTrackText(els.trackArtist, '')
   } else {
-    els.trackTitle.textContent = 'Press play to start'
-    els.trackArtist.textContent = `${snapshot.library.length} ${
-      snapshot.library.length === 1 ? 'track' : 'tracks'
-    }`
+    setTrackText(els.trackTitle, 'Press play to start')
+    setTrackText(
+      els.trackArtist,
+      `${snapshot.library.length} ${snapshot.library.length === 1 ? 'track' : 'tracks'}`,
+    )
   }
 
   const lines = notices()
@@ -464,12 +472,12 @@ setInterval(renderClockAndSeek, 1000)
 els.playBtn.innerHTML = PLAY_ICON
 
 if (!window.orca?.plugin?.request || !window.orca?.plugin?.on) {
-  els.trackTitle.textContent = 'Open Pomo Music in Orca'
-  els.trackArtist.textContent = 'This panel talks to its worker through Orca.'
+  setTrackText(els.trackTitle, 'Open Pomo Music in Orca')
+  setTrackText(els.trackArtist, 'This panel talks to its worker through Orca.')
 } else {
   window.orca.plugin.on('state', applySnapshot)
   void ask('getState').catch((err) => {
-    els.trackTitle.textContent = 'Could not load Pomo Music'
-    els.trackArtist.textContent = errorMessage(err)
+    setTrackText(els.trackTitle, 'Could not load Pomo Music')
+    setTrackText(els.trackArtist, errorMessage(err))
   })
 }
